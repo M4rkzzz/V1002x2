@@ -37,6 +37,7 @@ echo "[V1002x2] Building libtree_qsa.so ..."
 build_so "front.so" "$ROOT_DIR/csrc/moe_sm70/front.cu"
 build_so "rill.so" "$ROOT_DIR/csrc/moe_sm70/rill.cu"
 build_so "shoal.so" "$ROOT_DIR/csrc/moe_sm70/shoal.cu"
+build_so "libprefill_moe_fast.so" "$ROOT_DIR/csrc/moe_sm70/prefill_moe_fast.cu"
 
 # 4. DFlash2 Draft, Layer-1 PLE & Wave 2 Kernels
 build_so "flow.so" "$ROOT_DIR/csrc/dflash2_ple/flow.cu"
