@@ -1,0 +1,13 @@
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -1116,6 +1116,10 @@
+                     hidden_states=hidden_states,
+                     residual=residual,
+                     next_norm=next_norm,
++                    next_packed=(
++                        self.layers[idx + 1].attention_conv.kernel_projection._sm70_dflash2_conv_prepare_packed
++                        if idx + 1 < num_layers else None
++                    ),
+                 )
+             return hidden_states
+         for layer in self.layers:

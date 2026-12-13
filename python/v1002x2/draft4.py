@@ -1,5 +1,8 @@
 import ctypes as C,torch
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 lib=load_lib('head.so')
 lib.launch.argtypes=[C.c_int]+[C.c_void_p]*3+[C.c_float]+[C.c_void_p]*2
 

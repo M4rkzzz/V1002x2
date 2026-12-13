@@ -1,0 +1,56 @@
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -2430,6 +2430,18 @@
+                 key[:num_tokens],
+                 value[:num_tokens],
+             )
++        if (num_tokens == 8 and query.shape == (8, 2560) and output.shape == (8, 4, 256)
++                and side_metadata.seq_lens.shape[0] == 1
++                and self.kv_cache_dtype in ("int8", "int8_per_token_head")):
++            from .ple_layer import _tree7_ple_m8
++            if any(map(_tree7_ple_m8, metadata.values())):
++                from tree_qsa import forward
++                from branch_runtime import state
++                descriptor = get_forward_context().batch_descriptor
++                bucket = None if descriptor is None else descriptor.attention_context_bucket
++                forward(self, query, hidden_states, positions, main_metadata, output, bucket)
++                state().route(f"qsa:{bucket}:{self.layer_name}")
++                return
+         dense_decode = self._use_dense_short_context(
+             num_tokens, side_metadata, main_metadata=main_metadata
+         )
+@@ -2670,6 +2682,18 @@
+                         self.topk_indices_buffer[:num_tokens],
+                         allow_direct_union=allow_direct_union,
+                     )
++        if (query.dim() == 2 and not fused_dense_prep_done
++                and self.kv_cache_dtype in ("int8", "int8_per_token_head")):
++            import prism_runtime
++            query, output_gate, selected = prism_runtime.transaction(
++                self, query, hidden_states, positions, main_metadata,
++                getattr(get_forward_context().batch_descriptor, "attention_context_bucket", None))
++            if query.shape[0] == 8 and output.shape == (8,4,256) and side_metadata.seq_lens.shape[0] == 1:
++                prism_runtime.attend(self,query,output_gate,selected,output,main_metadata,side_metadata,
++                                      getattr(get_forward_context().batch_descriptor, "attention_context_bucket", None))
++                return
++            key = value = query
++            fused_dense_prep_done = True
+         if not fused_dense_prep_done:
+             selected = self.indexer(
+                 hidden_states,
+@@ -2918,7 +2942,14 @@
+         fused_hcx_output = False
+         prepare_row_prefill = False
+         use_host_prep = self._sm70_qsa_host_prep and _sm70_qsa_host_prep_ready()
+-        if (self._sm70_qsa_prep or use_host_prep) and (
++        if (is_sm70_decode_graph_compiling() and side is not None
++                and self.kv_cache_dtype in ("int8", "int8_per_token_head")):
++            # Keep raw rows within the existing opaque QSA op. The prefill
++            # compiler and the FP16 path see the original computation.
++            query = key = value = qkv
++            gate = None
++            attn_output = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
++        elif (self._sm70_qsa_prep or use_host_prep) and (
+             is_sm70_decode_graph_compiling()
+             or (
+                 not torch.compiler.is_compiling()

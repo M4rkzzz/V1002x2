@@ -1,0 +1,76 @@
+{
+  "target_engine": "1Cat-vLLM 1.6.1+cu128",
+  "v1002x2_version": "0.4.0",
+  "patches": [
+    {
+      "patch": "01_gdn_verify.patch",
+      "module": "vllm.model_executor.layers.fla.ops.sm70.gdn_verify",
+      "rel": "model_executor/layers/fla/ops/sm70/gdn_verify.py"
+    },
+    {
+      "patch": "02_sm70_greedy_verify.patch",
+      "module": "vllm.v1.worker.gpu.spec_decode.sm70_greedy_verify",
+      "rel": "v1/worker/gpu/spec_decode/sm70_greedy_verify.py"
+    },
+    {
+      "patch": "03_model_runner.patch",
+      "module": "vllm.v1.worker.gpu.model_runner",
+      "rel": "v1/worker/gpu/model_runner.py"
+    },
+    {
+      "patch": "04_qwen3_dflash2.patch",
+      "module": "vllm.model_executor.models.qwen3_dflash2",
+      "rel": "model_executor/models/qwen3_dflash2.py"
+    },
+    {
+      "patch": "05_qwen3_dflash.patch",
+      "module": "vllm.model_executor.models.qwen3_dflash",
+      "rel": "model_executor/models/qwen3_dflash.py"
+    },
+    {
+      "patch": "06_ple_layer.patch",
+      "module": "vllm.models.qwen4_exp.nvidia.ple_layer",
+      "rel": "models/qwen4_exp/nvidia/ple_layer.py"
+    },
+    {
+      "patch": "07_dflash_sm70.patch",
+      "module": "vllm.model_executor.models.dflash_sm70",
+      "rel": "model_executor/models/dflash_sm70.py"
+    },
+    {
+      "patch": "08_skinny_sm70_moe.patch",
+      "module": "vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe",
+      "rel": "model_executor/layers/fused_moe/experts/skinny_sm70_moe.py"
+    },
+    {
+      "patch": "09_sm70_fp16_gemv.patch",
+      "module": "vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv",
+      "rel": "models/qwen4_exp/nvidia/sm70_fp16_gemv.py"
+    },
+    {
+      "patch": "10_qwen3_5_mtp_bounded_head.patch",
+      "module": "vllm.model_executor.models.qwen3_5_mtp_bounded_head",
+      "rel": "model_executor/models/qwen3_5_mtp_bounded_head.py"
+    },
+    {
+      "patch": "11_sm70_hcx.patch",
+      "module": "vllm.models.qwen4_exp.nvidia.sm70_hcx",
+      "rel": "models/qwen4_exp/nvidia/sm70_hcx.py"
+    },
+    {
+      "patch": "12_qsa.patch",
+      "module": "vllm.models.qwen4_exp.nvidia.qsa",
+      "rel": "models/qwen4_exp/nvidia/qsa.py"
+    },
+    {
+      "patch": "13_model.patch",
+      "module": "vllm.models.qwen4_exp.nvidia.model",
+      "rel": "models/qwen4_exp/nvidia/model.py"
+    },
+    {
+      "patch": "14_speculator.patch",
+      "module": "vllm.v1.worker.gpu.spec_decode.dflash2.speculator",
+      "rel": "v1/worker/gpu/spec_decode/dflash2/speculator.py"
+    }
+  ]
+}

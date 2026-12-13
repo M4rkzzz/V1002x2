@@ -1,9 +1,12 @@
 build/
+overlay/
 *.so
 *.o
 *.cubin
 *.ptx
 *.sass
+*.u8
+symbols.h
 *.log
 *.sha256
 __pycache__/

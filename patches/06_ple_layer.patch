@@ -1,0 +1,69 @@
+--- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
++++ b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+@@ -1622,6 +1622,11 @@
+             )
+             if reason is None:
+                 logger.info_once("SM70 fused small-batch PLE ngram-ID path enabled.")
++                if num_tokens == 8 and num_reqs == 1:
++                    metadata = get_forward_context().attn_metadata
++                    if isinstance(metadata, dict) and _tree7_ple_m8(metadata.get(self.layer_name)):
++                        from branch_ple import ngram_ids
++                        return ngram_ids(self, input_ids, ngram_context)
+                 return sm70_ple_ngram_ids(
+                     input_ids,
+                     query_start_loc,
+@@ -3405,6 +3410,12 @@
+ 
+ def prepare_sm70_ple_storage(model: nn.Module, vllm_config: VllmConfig) -> None:
+     """Shard TP4 replicated PLE key/value projections onto the SM70 LL bus."""
++    from ferry_runtime import install
++    from vllm.distributed import get_tp_group
++    target = model.model.layers[1].ple
++    assert isinstance(target, Qwen4ExpPLELayer)
++    assert all(isinstance(a.quant_method, UnquantizedLinearMethod) for a in (target.key_proj,target.value_proj))
++    install(target, get_tp_group())
+     if (
+         vllm_config.kernel_config.hc_weight_storage != "sharded"
+         or vllm_config.lora_config is not None
+@@ -3714,6 +3725,10 @@
+         emb_fp16 = layer._dequantize_embeddings(local_emb, hidden_states.dtype)
+     else:
+         emb_fp16 = layer._dequantize_embeddings(embeddings, hidden_states.dtype)
++    if layer.layer_idx == 1:
++        from ferry_runtime import project
++        key, value = project(layer, emb_fp16, hc_sequence_parallel)
++        return _ple_gate_norm_or_eager(layer, hidden_states, key, value, sm70_ok)
+     if (
+         not hc_sequence_parallel
+         and total_hd == 8192
+@@ -3803,6 +3818,17 @@
+ )
+ 
+ 
++def _tree7_ple_m8(meta):
++    # An 8-token prefill or a shorter padded decode is not a tree.
++    return (
++        isinstance(meta, PleShortConvAttentionMetadata)
++        and meta.num_prefills == meta.num_decodes == 0
++        and meta.num_reqs == meta.num_spec_decodes == 1
++        and meta.num_spec_decode_tokens == meta.num_actual_tokens == 8
++        and meta.spec_query_len == 8
++    )
++
++
+ def qwen4_exp_ple_short_conv_add_inplace(
+     inputs: torch.Tensor,
+     residual_inout: torch.Tensor,
+@@ -3864,6 +3890,12 @@
+             )
+             and current_platform.is_device_capability((7, 0))
+         ):
++            if _tree7_ple_m8(meta):
++                from branch_ple import conv_add
++                return conv_add(
++                    layer_name, residual_inout, conv_state, inputs, conv_weights,
++                    spec_ids, meta.num_accepted_tokens,
++                )
+             torch.ops._C.qwen38_ple_spec_add_sm70_out(
+                 residual_inout,
+                 conv_state,

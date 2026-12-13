@@ -65,20 +65,27 @@ __global__ void select7(const int64_t* ids,const float* scores,const uint4* tabl
 
 // target[b,physical_row] is an actual greedy argmax. Only the final winning
 // target is a bonus. No commit occurs here; callers must consume path, not [:n].
+template<bool Elect>
 __global__ void verify7(const void* inputs,const uint4* plan,const void* target,const int* limit,
                         int* packet,int64_t* output,int* count,int input_bytes,int target_bytes){
   int b=blockIdx.x,t=threadIdx.x,idx=b*8+t;
   constexpr unsigned mask=255;
   unsigned meta=plan[idx].x,parent=meta&255,anc=(meta>>16)&255;
   int depth=(meta>>8)&255;
-  const float2* pairs = (const float2*)target + b*32 + t;
-  float2 win = pairs[0];
+  int value;
+  if constexpr (Elect) {
+    const float2* pairs = (const float2*)target + b*32 + t;
+    float2 win = pairs[0];
   #pragma unroll
-  for(int r=1;r<4;++r){
-    float2 next=pairs[r*8];
-    if(next.x>win.x || (isnan(next.x)&&!isnan(win.x)))win=next;
+    for(int r=1;r<4;++r){
+      float2 next=pairs[r*8];
+      if(next.x>win.x || (isnan(next.x)&&!isnan(win.x)))win=next;
+    }
+    value=int(win.y);
+  } else {
+    // Greedy fallback already elected one integer token per row.
+    value = target_bytes == 8 ? int(((const int64_t*)target)[idx]) : ((const int*)target)[idx];
   }
-  int value=int(win.y);
   int input=input_bytes==8 ? int(((const int64_t*)inputs)[idx]) : ((const int*)inputs)[idx];
   int* trace=packet+34*b;
   trace[18+t]=value;
@@ -110,7 +117,12 @@ extern "C" int make_plan(int n,const int64_t* ids,const float* scores,const uint
 }
 extern "C" int verify(int n,int ib,int tb,const void* draft,const uint4* plan,const void* target,
     const int* limit,int* packet,int64_t* output,int* count,cudaStream_t stream){
-  verify7<<<n,8,0,stream>>>(draft,plan,target,limit,packet,output,count,ib,tb);
+  verify7<true><<<n,8,0,stream>>>(draft,plan,target,limit,packet,output,count,ib,tb);
+  return cudaGetLastError();
+}
+extern "C" int verify_ids(int n,int ib,int tb,const void* draft,const uint4* plan,const void* target,
+    const int* limit,int* packet,int64_t* output,int* count,cudaStream_t stream){
+  verify7<false><<<n,8,0,stream>>>(draft,plan,target,limit,packet,output,count,ib,tb);
   return cudaGetLastError();
 }
 extern "C" int collect_rows(int n,int vectors,const uint4* bank,uint4* live,const int* path,

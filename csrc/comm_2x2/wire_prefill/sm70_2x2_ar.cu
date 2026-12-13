@@ -233,6 +233,7 @@ struct alignas(256) Host {
   uint32_t flag[2][32][FLAG_STRIDE];
 };
 }
+#include "layout.cuh"
 struct DevIpcLayout {
   size_t tw;
   SmallDevOffs s1, s2, s4, s8, lg, push;
@@ -302,7 +303,7 @@ static DevIpcLayout compute_dev_layout(size_t max_bytes) {
   L.push.nv_in_flag_off = cur; cur += push_fb;
   L.push.nv_in_ack_off = cur; cur += push_fb;
   L.tw=cur; cur+=sizeof(tagwire::Dev)*6;
-  L.total_bytes = cur;
+  L.total_bytes = cur + sizeof(neon::Device);
   return L;
 }
 
@@ -339,6 +340,7 @@ static HostRankLayout compute_host_layout(size_t max_bytes) {
 
   alloc_small_host(cur, H.push, SMALL_SLOTS, SMALL_LOW_MAX_BYTES, SMALL_PUSH_MAX_BLOCKS);
   H.tw=cur; cur+=sizeof(tagwire::Host)*6;
+  cur += sizeof(neon::Host);
   H.per_rank_bytes = (cur + (2 * 1024 * 1024 - 1)) & ~size_t(2 * 1024 * 1024 - 1);
   return H;
 }
@@ -2252,7 +2254,11 @@ static void destroy_handle(int64_t handle_id) {
   delete h;
 }
 
+#include "wire.cuh"
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("neon_selector_out", &neon::selector_out);
+  m.def("neon_gather_out", &neon::gather_out);
+  m.def("neon_sizes", [](){ return py::make_tuple(sizeof(neon::Device),sizeof(neon::Host)); });
   m.def("set_tag_path",[](int64_t id,int path){reinterpret_cast<Handle2x2*>(id)->tag_path=path;});
   m.def("tag_sizes",[](){return py::make_tuple(sizeof(tagwire::Dev),sizeof(tagwire::Host));});
   m.def("set_link", [](int64_t id,int mode,int parts) {

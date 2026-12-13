@@ -1,0 +1,52 @@
+--- a/vllm/model_executor/layers/fla/ops/sm70/gdn_verify.py
++++ b/vllm/model_executor/layers/fla/ops/sm70/gdn_verify.py
+@@ -81,6 +81,15 @@
+     ):
+         z, norm_w, norm_eps = fused_norm
+         conv_state, conv_w, conv_acc = fused_conv
++        if requests==1 and tokens==8:
++            from branch_runtime import state as tree_state
++            from twine_op import verify_tree
++            tree=tree_state()
++            i=tree.layer(rbuf)
++            verify_tree(mixed_qkv,a,b,A_log,dt_bias,state,verify_out.view(8,8,128),
++                        query_start,state_indices,rbuf,rn,rmap,ckt,cks,z,norm_w,norm_eps,
++                        conv_state,conv_w,conv_acc,tree.plan,tree.records[i])
++            return verify_out, state
+         torch.ops._C.sm70_gdn_verify_conv_gated_norm_out(
+             mixed_qkv,
+             a,
+@@ -183,31 +192,5 @@
+ ):
+     """Commit the previous verification of rows that verify no drafts this
+     step: replay their accepted tokens into the committed state (T = 0)."""
+-    k_heads, v_heads = contract.local_k_heads, contract.local_v_heads
+-    width = 2 * k_heads * contract.head_k_dim + v_heads * contract.head_v_dim
+-    empty = state.new_empty((0, width), dtype=torch.float16)
+-    gates = state.new_empty((0, v_heads), dtype=torch.float16)
+-    out = state.new_empty((0, v_heads, contract.head_v_dim), dtype=torch.float16)
+-    torch.ops._C.sm70_gdn_verify_out(
+-        empty,
+-        gates,
+-        gates,
+-        A_log,
+-        dt_bias,
+-        state,
+-        out,
+-        starts,
+-        state_indices,
+-        None,
+-        k_heads,
+-        v_heads,
+-        contract.head_k_dim**-0.5,
+-        1,
+-        replay_buffer,
+-        replay_counts,
+-        None,
+-        stride,
+-        replay_map,
+-        ckpt_token,
+-        ckpt_slot,
+-    )
++    from twine_op import flush
++    flush(state,state_indices,replay_buffer,replay_counts,replay_map,ckpt_slot)

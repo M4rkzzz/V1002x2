@@ -1,0 +1,58 @@
+--- a/vllm/models/qwen4_exp/nvidia/sm70_hcx.py
++++ b/vllm/models/qwen4_exp/nvidia/sm70_hcx.py
+@@ -16,6 +16,7 @@
+ from typing import Any
+ 
+ import torch
++from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
+ import torch.distributed as dist
+ 
+ from vllm.logger import init_logger
+@@ -217,8 +218,13 @@
+                 out, 0, x, out_qpn8_codes, out_qpn8_scales, 16, 2, False, False
+             )
+             return out
++    if x.shape[0]==8 and prefill_only and name.startswith('qwen4_sp_layer') and is_sm70_decode_graph_compiling():
++        from local_op import project
++        return project(x.new_empty((8,2048)),x,layer,name)
+     projected, _ = layer(x)
+-    if needs_allreduce:
++    owns_partial = (x.shape[0] == 8 and prefill_only and name.startswith('qwen4_sp_layer')
++                    and is_sm70_decode_graph_compiling())
++    if needs_allreduce and not owns_partial:
+         from vllm.distributed import tensor_model_parallel_all_reduce
+ 
+         projected = tensor_model_parallel_all_reduce(projected)
+@@ -228,6 +234,9 @@
+ def _output_projection_fake(x: torch.Tensor, name: str) -> torch.Tensor:
+     layer = _OUTPUT_PROJECTIONS[name][0]
+     return x.new_empty((x.shape[0], layer.output_size))
++
++
++_direct_seen = set()
+ 
+ 
+ def _output_projection_out(out: torch.Tensor, x: torch.Tensor, name: str) -> None:
+@@ -236,6 +245,22 @@
+     prefill_only = entry[2] if len(entry) > 2 else False
+     rows = x.shape[0]
+     batch_m = hcx_batch_m_for(layer.output_size, x)
++    if (rows == 8 and prefill_only and name.startswith("qwen4_sp_layer")
++            and is_sm70_decode_graph_compiling()):
++        if name not in _direct_seen:
++            from .sm70_fp16_gemv import _can_use_dense_batch
++            assert layer._sm70_qwen38_dense_batch and _can_use_dense_batch(x, layer.weight, layer.prefix)
++            assert layer.bias is None and not layer.reduce_results
++            assert x.shape == (8, 1024) and layer.weight.shape == (2048, 1024)
++            assert out.shape == (8, 2048) and out.dtype == torch.float16 and out.is_contiguous()
++            assert out.data_ptr() % 16 == 0 and x.data_ptr() != out.data_ptr()
++            _direct_seen.add(name)
++            if len(_direct_seen) == 30:
++                assert _direct_seen == {f"qwen4_sp_layer{i}" for i in range(40) if i % 4 != 3}
++                print(f"[direct_gdn] rank={torch.cuda.current_device()} sites=30", flush=True)
++        from local_op import project
++        project(out,x,layer,name)
++        return
+     if not prefill_only and 0 < rows <= batch_m and defer:
+         if out.data_ptr() != x.data_ptr() or not x.is_contiguous():
+             out.reshape(-1)[: x.numel()].copy_(x.reshape(-1))

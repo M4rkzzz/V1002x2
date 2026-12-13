@@ -1,0 +1,113 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -573,6 +573,12 @@
+                     loaded_cuda_model_storage({"target": self.model}),
+                 )
+                 self.speculator.load_model(self.model)
++                from vllm.distributed import get_tp_group
++                import island
++                sel=self.speculator.model.model.candidate_selector
++                island.connect(sel.successor_codebook,sel.predecessor_codebook,get_tp_group().cpu_group)
++                from vllm.model_executor.models.dflash_sm70 import pack_gates
++                pack_gates(self.speculator.model.model.layers)
+                 if self.vllm_config.kernel_config.qsa_host_kv_active:
+                     before, after = reclaim_cpu_allocator_pages()
+                     logger.info(
+@@ -1275,6 +1281,7 @@
+             self._ple_offload_connector.release_outputs()
+         self._capture_sm70_greedy_verify_graphs()
+         self._capture_exec_meta_graphs()
++        self._w2_step=None
+         torch.accelerator.empty_cache()
+         # Freeze long-lived startup objects (weights, modules, CUDA graphs,
+         # Triton caches) so Python cyclic GC never scans them during decode.
+@@ -1454,13 +1461,20 @@
+                     cu_buf = cu_base[: num_reqs + 1]
+                     g = torch.cuda.CUDAGraph()
+                     with torch.cuda.graph(g, pool=greedy_pool, stream=gc_ctx.stream):
+-                        target_ids = self.model.get_top_tokens(hidden_buf).view(-1)
+-                        g_sampled, g_num_sampled = greedy_verify(
+-                            target_ids,
+-                            input_ids_buf,
+-                            cu_buf,
+-                            self.num_speculative_steps,
+-                        )
++                        if num_reqs==1 and rows_per_req==8:
++                            from vote import elect
++                            g_sampled,g_num_sampled=elect(self.model.language_model,hidden_buf,input_ids_buf)
++                        else:
++                            target_ids = self.model.get_top_tokens(hidden_buf).view(-1)
++                            g_sampled, g_num_sampled = greedy_verify(
++                                target_ids,
++                                input_ids_buf,
++                                cu_buf,
++                                self.num_speculative_steps,
++                            )
++                    if num_reqs==1 and rows_per_req==8:
++                        from branch_runtime import state
++                        state().capture_publish(gc_ctx.stream)
+                     captured_entries[num_reqs] = _Sm70GreedyVerifyGraphEntry(
+                         graph=g,
+                         out_sampled=g_sampled,
+@@ -2929,6 +2943,14 @@
+                 and self._exec_meta_supported_static()
+             )
+ 
++            step8=(batch_desc.cg_mode==CUDAGraphMode.FULL and uniform_tok_count==8
++                   and scheduler_output.total_num_scheduled_tokens==8
++                   and batch_desc.num_tokens==8 and bool(scheduler_output.scheduled_spec_decode_tokens))
++            recording_step=step8 and self._w2_step is None
++            if recording_step:
++                import step
++                step.begin()
++            if step8:can_use_exec_meta_graph=not recording_step
+             # Common case.
+             # Prepare all the inputs and copy to the input buffers.
+             input_batch = self.prepare_inputs(
+@@ -2958,6 +2980,7 @@
+                     if meta_key is not None
+                     else None
+                 )
++                if step8:meta_graph=self._w2_step
+                 if meta_graph is not None:
+                     model_state._batch_num_accepted_ready_key = None
+                     if model_state._align_mode:
+@@ -3186,6 +3209,8 @@
+                 ):
+                     self._exec_meta_graph_warmed.add(post_key)
+ 
++        if not dummy_run and recording_step:
++            self._w2_step=step.Step(self)
+         inputs_embeds = None
+         if self.supports_mm_inputs and self.is_first_pp_rank:
+             # Run MM encoder (if needed) and get multimodal embeddings.
+@@ -3383,8 +3408,14 @@
+             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
+             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+ 
+-        # Last rank: sample tokens
+-        if self.speculator is not None:
++        # M8 DFlash contexts use accepted rows, not the order in which edges
++        # were expanded. The token positions in the runner remain dense.
++        from branch_runtime import state as tree_state
++        m8=(input_batch.num_reqs==1 and input_batch.num_tokens==8 and
++            input_batch.num_draft_tokens==7 and not input_batch.is_prefilling_np[0])
++        if not input_batch.num_draft_tokens:
++            tree_state().begin(input_batch,grammar_output is None and self._can_use_sm70_greedy_fastpath(input_batch))
++        if self.speculator is not None and not m8:
+             self.speculator.prepare_target_context(
+                 input_batch, hidden_states, aux_hidden_states
+             )
+@@ -3462,6 +3493,12 @@
+                 computed_prefill_lens + 1,  # +1 to consider the skew in eagle
+             )
+ 
++        if m8:
++            # All state commits precede mamba_align. Only the accepted prefix
++            # enters context projection and storage; the bonus is the next root.
++            tree_state().commit(num_sampled,input_batch.positions)
++            self.speculator.prepare_target_context(input_batch,hidden_states,aux_hidden_states)
++            assert self.speculator._prepared_context_batch is input_batch
+         # Postprocess results and update request states.
+         # NOTE: This is intentionally done after creating the AsyncOutput,
+         # ensuring that `copy_event` is recorded before calling postprocess.

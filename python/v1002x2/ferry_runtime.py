@@ -2,7 +2,10 @@
 import weakref
 import torch
 import torch.distributed as dist
-from .ferry_op import Ferry
+try:
+    from .ferry_op import Ferry
+except ImportError:
+    from ferry_op import Ferry
 
 
 

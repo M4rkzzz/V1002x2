@@ -6,7 +6,10 @@ import torch.distributed as dist
 
 p=c.c_void_p
 u=c.c_uint
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 lib=load_lib('ferry.so')
 lib.create.argtypes=[p,u,p,p,u,p]
 lib.connect_pair.argtypes=[p,p]

@@ -3,7 +3,10 @@ from pathlib import Path
 import inspect
 import torch
 from triton.runtime.jit import JITFunction
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 lib=load_lib('libstep.so')
 lib.launch.argtypes=[C.c_void_p,C.c_void_p]
 fields=[

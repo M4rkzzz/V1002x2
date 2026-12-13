@@ -1,0 +1,128 @@
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -570,6 +570,8 @@
+ 
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         super().__init__(vllm_config, device)
++        import branch_runtime
++        branch_runtime.init(device)
+         self._sm70_dflash2_policy = (
+             capture_sm70_dflash2_config(vllm_config) or Sm70DFlash2Config()
+         )
+@@ -1223,6 +1225,9 @@
+                         self._context_aux_buf[:num_tokens]
+                     )
+                     self.hidden_states[:num_tokens].copy_(combined)
++                if num_tokens==8:
++                    from branch_runtime import state
++                    state().context(self.hidden_states[:8])
+                 all_k, all_v = self.model.model.compute_context_kv(
+                     self.hidden_states[:num_tokens],
+                     self._context_target_positions[:num_tokens],
+@@ -1264,15 +1269,29 @@
+                             dim=-1,
+                             out=self._context_aux_buf[:num_tokens],
+                         )
+-                        combined = self.model.combine_hidden_states(
+-                            self._context_aux_buf[:num_tokens]
+-                        )
+-                        self.hidden_states[:num_tokens].copy_(combined)
++                        if num_tokens == 8:
++                            from branch_runtime import state
++                            from vllm.distributed.parallel_state import get_tp_group
++                            from predraft import context
++                            model=self.model.model
++                            local=model.fc(self._context_aux_buf[:8]);raw=get_tp_group().all_gather(local.contiguous(),dim=0)
++                            assert raw.shape==(32,512) and raw.dtype==torch.float16 and raw.is_contiguous()
++                            tree=state();tree.route('context');norm=model.hidden_norm
++                            ready=torch.empty_like(self.hidden_states[:8])
++                            rc=context(raw,tree.path,tree.count,norm.weight,self.hidden_states[:8],ready,norm.variance_epsilon,torch.cuda.current_stream().cuda_stream)
++                            assert rc==0,rc
++                            print(f'[predraft] context rank={torch.cuda.current_device()}',flush=True)
++                        else:
++                            combined = self.model.combine_hidden_states(self._context_aux_buf[:num_tokens])
++                            self.hidden_states[:num_tokens].copy_(combined)
+                     else:
+                         assert cg_hid is not None
+                         self.hidden_states[:num_tokens].copy_(cg_hid[:num_tokens])
+                     compute_fn = self.model.model.compute_context_kv
+-                    if "out_k" in compute_fn.__code__.co_varnames:
++                    if num_tokens==8:
++                        assert self._context_aux_buf is not None
++                        compute_fn(self.hidden_states[:8],cg_pos[:8],out_k=all_k,out_v=all_v,ready_norm=ready)
++                    elif "out_k" in compute_fn.__code__.co_varnames:
+                         compute_fn(
+                             self.hidden_states[:num_tokens],
+                             cg_pos[:num_tokens],
+@@ -1399,6 +1418,8 @@
+                 with torch.cuda.graph(combined, pool=pool):
+                     self.model.model.store_context_kv(all_k, all_v, slots)
+                     for gid, builder in builders:
++                        if num_tokens==8:
++                            continue
+                         bt = self.block_tables.input_block_tables[gid][:num_reqs]
+                         sl = self.input_buffers.seq_lens[:num_reqs]
+                         qsl = self.input_buffers.query_start_loc[: num_reqs + 1]
+@@ -1616,6 +1637,16 @@
+                 group_dcp = bt._dcp_sharded[gid]
+                 group_cp_size = bt.cp_size if group_dcp else 1
+                 group_cp_rank = bt.cp_rank if group_dcp else 0
++                if num_reqs == 1:
++                    from predraft import update
++                    buf=self.input_buffers
++                    feed=(input_batch.idx_mapping,num_sampled,last_sampled,input_batch.positions,bt.input_block_tables[gid],temperature,seeds)
++                    # commit=0 only dereferences last; history stride is unused.
++                    state=(num_sampled,num_sampled,last_sampled,num_sampled,num_sampled,num_rejected,last_sampled)
++                    outputs=(buf.input_ids,buf.positions,buf.query_start_loc,buf.seq_lens,query_slot_mappings[gid],self.context_positions,self._context_slot_mappings[i],self.sample_indices,self.sample_pos,self.sample_idx_mapping,self.temperature,self.seeds)
++                    rc=update(feed,state,outputs,bt.kernel_block_sizes[gid],self.max_model_len,self.parallel_drafting_token_id,False,torch.cuda.current_stream().cuda_stream)
++                    assert rc==0,rc
++                    continue
+                 prepare_dflash_inputs(
+                     self.input_buffers,
+                     query_slot_mappings[gid],
+@@ -2036,6 +2067,26 @@
+             num_warps=1,
+         )
+ 
++    def _run_model(self,num_tokens,attn_metadata,slot_mappings,num_tokens_across_dp,cudagraph_runtime_mode=CUDAGraphMode.NONE):
++        if num_tokens!=8 or not torch.cuda.is_current_stream_capturing():
++            return super()._run_model(num_tokens,attn_metadata,slot_mappings,num_tokens_across_dp,cudagraph_runtime_mode)
++        from vllm.forward_context import BatchDescriptor,set_forward_context
++        from vllm.distributed import tensor_model_parallel_all_reduce
++        from predraft import embed
++        gid,=self.draft_kv_cache_group_ids
++        group,=self.attn_groups[gid];ws=group.get_metadata_builder(0).metadata_workspace
++        md=lambda w:(w.block_table,w.seq_lens,w.query_start_loc)
++        model=self.model.model;emb=model.embed_tokens;buf=self.input_buffers
++        assert not model.has_separate_mask_embedding and model.input_embedding_scale==1 and emb.weight.shape==(62080,2048)
++        with set_forward_context(attn_metadata,self.vllm_config,num_tokens=num_tokens,cudagraph_runtime_mode=cudagraph_runtime_mode,num_tokens_across_dp=num_tokens_across_dp,slot_mapping=slot_mappings,batch_descriptor=BatchDescriptor(num_tokens=num_tokens)):
++            local=torch.empty_like(self.inputs_embeds[:8]);bt=self.block_tables.input_block_tables[gid]
++            rc=embed(bt,buf.seq_lens,buf.query_start_loc,buf.input_ids,emb.weight,md(ws.draft),md(ws.smallq),local,emb.shard_indices.org_vocab_start_index,torch.cuda.current_stream().cuda_stream)
++            assert rc==0,rc
++            reduced=tensor_model_parallel_all_reduce(local)
++            print(f'[predraft] embed rank={torch.cuda.current_device()}',flush=True)
++            self.inputs_embeds[:8].copy_(reduced)
++            return self.model(input_ids=None,positions=buf.positions[:8],inputs_embeds=self.inputs_embeds[:8])
++
+     def _generate_draft(
+         self,
+         num_reqs: int,
+@@ -2063,7 +2114,7 @@
+             num_reqs, self.draft_block, self.selector_top_k
+         )
+         unary_logits = unary_logits.view_as(candidate_ids)
+-        anchor_token_ids = self.input_buffers.input_ids[self._anchor_indices[:num_reqs]]
++        anchor_token_ids = self.input_buffers.input_ids[:1] if num_reqs == 1 else self.input_buffers.input_ids[self._anchor_indices[:num_reqs]]
+         scores = self.model.model.candidate_selector(
+             candidate_ids,
+             unary_logits,
+@@ -2135,6 +2186,9 @@
+         if self.draft_logits is not None:
+             self._cache_draft_logits(candidate_ids, num_sample)
+         self._apply_lookup(num_reqs)
++        if num_reqs==1 and self.draft_block==7:
++            from branch_runtime import state
++            state().propose(candidate_ids,scores,self.draft_tokens[0,:7])
+         req_states = getattr(self, "_req_states", None)
+         req_draft_tokens = (
+             getattr(req_states, "draft_tokens", None)

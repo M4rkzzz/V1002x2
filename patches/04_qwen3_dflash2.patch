@@ -1,0 +1,310 @@
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -333,60 +333,14 @@
+     eps: float,
+     in_row_scales: torch.Tensor | None = None,
+     in_residual_scale: float = 1.0,
++    ahead: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    m, h = partial.shape
+-    if (
+-        h == 2048
+-        and partial.is_cuda
+-        and partial.dtype == torch.float16
+-        and not torch.cuda.is_current_stream_capturing()
+-    ):
+-        _get_dflash2_tp4_ar_ipc(partial.device)
+-    if (
+-        16 <= m <= 64
+-        and (m % 8 == 0)
+-        and h == 2048
+-        and taps == 2
+-        and group_size == 16
+-        and num_groups == 128
+-        and partial.is_cuda
+-        and partial.dtype == torch.float16
+-        and delta.dtype == torch.float16
+-        and base.dtype == torch.float16
+-        and norm_weight.dtype == torch.float16
+-        and residual.dtype in (torch.float32, torch.float16)
+-    ):
+-        ar_ipc = _DF2_AR_IPC_CACHE.get(
+-            -1 if partial.device.index is None else int(partial.device.index)
+-        )
+-        if ar_ipc is not None:
+-            buffers, rk = ar_ipc
+-            partial_c = partial if partial.is_contiguous() else partial.contiguous()
+-            res_c = residual if residual.is_contiguous() else residual.contiguous()
+-            sc_c = (
+-                in_row_scales.contiguous()
+-                if in_row_scales is not None and not in_row_scales.is_contiguous()
+-                else in_row_scales
+-            )
+-            out_norm = partial_c.new_empty((m, h))
+-            out_res = partial_c.new_empty((m, h), dtype=torch.float32)
+-            torch.ops._C.sm70_dflash2_tp4_ar_conv_rmsnorm_out(
+-                out_norm,
+-                out_res,
+-                partial_c,
+-                delta,
+-                base,
+-                res_c,
+-                norm_weight,
+-                sc_c,
+-                float(1.0 / in_residual_scale),
+-                float(residual_scale),
+-                float(eps),
+-                int(block_size),
+-                buffers,
+-                int(rk),
+-            )
+-            return out_norm, out_res
++    if partial.shape == (8, 2048):
++        from current_runtime import current
++        assert (block_size, num_groups, group_size, taps) == (8, 128, 16, 2)
++        assert residual_scale == 256.0 and eps == 1e-6
++        assert in_residual_scale == (1.0 if in_row_scales is None else 256.0)
++        return current(partial, delta, base, residual, norm_weight, in_row_scales, ahead)
+ 
+     reduced = tensor_model_parallel_all_reduce(partial)
+     return _dflash_conv_rmsnorm_op(
+@@ -420,6 +374,7 @@
+     eps: float,
+     in_row_scales: torch.Tensor | None = None,
+     in_residual_scale: float = 1.0,
++    ahead: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     return (
+         torch.empty_like(partial),
+@@ -428,7 +383,7 @@
+ 
+ 
+ direct_register_custom_op(
+-    op_name="sm70_dflash_ar_conv_rmsnorm",
++    op_name="current_ar_conv_rmsnorm",
+     op_func=_dflash_ar_conv_rmsnorm_op,
+     fake_impl=_dflash_ar_conv_rmsnorm_fake,
+ )
+@@ -1112,10 +1067,7 @@
+             and current_platform.is_device_capability(
+                 70, device_id=torch.accelerator.current_device_index()
+             )
+-            and _get_dflash2_tp4_ar_ipc(
+-                torch.device("cuda", torch.accelerator.current_device_index())
+-            )
+-            is not None
++            and hasattr(torch.ops._C, "sm70_dflash_conv_rmsnorm_out")
+         )
+         if self._sm70_fused_ar_conv_norm:
+             self.self_attn.o_proj.reduce_results = False
+@@ -1148,12 +1100,13 @@
+         hidden_states: torch.Tensor,
+         residual: torch.Tensor | None,
+         next_norm: DFlashSM70RMSNorm | None = None,
++        next_packed: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         if (
+             self._sm70_fused_ar_conv_norm or self._sm70_fused_conv_norm
+         ) and next_norm is not None:
+             fused_op = (
+-                torch.ops.vllm.sm70_dflash_ar_conv_rmsnorm
++                torch.ops.vllm.current_ar_conv_rmsnorm
+                 if self._sm70_fused_ar_conv_norm
+                 else torch.ops.vllm.sm70_dflash_conv_rmsnorm
+             )
+@@ -1179,6 +1132,7 @@
+                 float(self.post_attention_layernorm.variance_epsilon),
+                 None,
+                 1.0,
++                self.mlp_conv.kernel_projection._sm70_dflash2_conv_prepare_packed,
+             )
+ 
+             hidden_states, coefficients = self.mlp_conv.prepare(
+@@ -1201,6 +1155,7 @@
+                 float(next_norm.variance_epsilon),
+                 row_scales,
+                 float(DFLASH_SM70_WIDE_OUTPUT_SCALE),
++                next_packed,
+             )
+             return hidden_states, residual
+ 
+@@ -1312,6 +1267,15 @@
+     )
+ 
+ 
++def _island_lookup(s: torch.Tensor,p: torch.Tensor,i: torch.Tensor,a: torch.Tensor) -> torch.Tensor:
++    from island import gather
++    return gather(s,p,i,a)
++
++def _island_fake(s: torch.Tensor,p: torch.Tensor,i: torch.Tensor,a: torch.Tensor) -> torch.Tensor:
++    return s.new_empty((2,i.shape[0],7,16,256))
++
++direct_register_custom_op(op_name="w4_island_lookup",op_func=_island_lookup,fake_impl=_island_fake)
++
+ @support_torch_compile
+ class CandidateSelector(nn.Module):
+     def __init__(
+@@ -1327,12 +1291,12 @@
+         super().__init__()
+         self.top_k = top_k
+         self.vocab_size = vocab_size
+-        tp_size = get_tensor_model_parallel_world_size() if shard_codebooks else 1
++        tp_size = 2 if shard_codebooks else 1
+         # Sharded: each rank keeps a contiguous 1/TP of the vocabulary rows.
+         self.shard_codebooks = tp_size > 1
+         self.rows_per_rank = -(-vocab_size // tp_size)
+         self.vocab_start = (
+-            get_tensor_model_parallel_rank() * self.rows_per_rank
++            (get_tensor_model_parallel_rank() & 1) * self.rows_per_rank
+             if self.shard_codebooks
+             else 0
+         )
+@@ -1364,116 +1328,10 @@
+         hidden_states: torch.Tensor,
+         anchor_token_ids: torch.Tensor,
+     ) -> torch.Tensor:
+-        if (
+-            self.top_k == 16
+-            and self.predecessor_codebook.shape[1] == 256
+-            and not envs.VLLM_BATCH_INVARIANT
+-            and getattr(self.hidden_projection, "bias", None) is None
+-            and hidden_states.is_cuda
+-            and hidden_states.ndim == 3
+-            and hidden_states.dtype == torch.float16
+-            and self.predecessor_codebook.dtype == torch.float16
+-            and self.successor_codebook.dtype == torch.float16
+-            and candidate_ids.ndim == 3
+-            and candidate_ids.dtype == torch.int64
+-            and unary_logits.shape == candidate_ids.shape
+-            and unary_logits.dtype == torch.float32
+-            and anchor_token_ids.ndim == 1
+-            and anchor_token_ids.dtype == torch.int64
+-            and hidden_states.shape[0] == candidate_ids.shape[0]
+-            and hidden_states.shape[1] == candidate_ids.shape[1]
+-            and candidate_ids.shape[1] >= 1
+-            and hasattr(torch.ops._C, "sm70_dflash2_score_edges_out")
+-        ):
+-            h_dim = hidden_states.shape[2]
+-            hs_2d = hidden_states.reshape(-1, h_dim).contiguous()
+-            cand_c = (
+-                candidate_ids
+-                if candidate_ids.is_contiguous()
+-                else candidate_ids.contiguous()
+-            )
+-            unary_c = (
+-                unary_logits
+-                if unary_logits.is_contiguous()
+-                else unary_logits.contiguous()
+-            )
+-            anchor_c = (
+-                anchor_token_ids
+-                if anchor_token_ids.is_contiguous()
+-                else anchor_token_ids.contiguous()
+-            )
+-            if self.shard_codebooks:
+-                packed_proj = getattr(
+-                    self.hidden_projection, "_sm70_dflash2_fp16_packed", None
+-                )
+-                geom = getattr(
+-                    self.hidden_projection, "_sm70_dflash2_fp16_geometry", None
+-                )
+-                if (
+-                    packed_proj is not None
+-                    and geom in {(8, 8), (8, 16)}
+-                    and hasattr(torch.ops._C, "sm70_dflash2_selector_prep_sharded_out")
+-                ):
+-                    hidden_2d, lookup_local = (
+-                        torch.ops.vllm.sm70_dflash2_selector_prep_sharded(
+-                            hs_2d,
+-                            packed_proj,
+-                            self.hidden_projection.weight,
+-                            self.predecessor_codebook,
+-                            self.successor_codebook,
+-                            cand_c,
+-                            anchor_c,
+-                            self.vocab_size,
+-                            self.vocab_start,
+-                        )
+-                    )
+-                    lookup_reduced = tensor_model_parallel_all_reduce(lookup_local)
+-                    return torch.ops.vllm.sm70_dflash2_score_edges(
+-                        hidden_2d,
+-                        unary_c,
+-                        lookup_reduced,
+-                        self.predecessor_codebook,
+-                        self.successor_codebook,
+-                        cand_c,
+-                        anchor_c,
+-                        self.vocab_size,
+-                    )
+-            else:
+-                hidden_2d = self.hidden_projection(hs_2d).contiguous()
+-                return torch.ops.vllm.sm70_dflash2_score_edges(
+-                    hidden_2d,
+-                    unary_c,
+-                    None,
+-                    self.predecessor_codebook,
+-                    self.successor_codebook,
+-                    cand_c,
+-                    anchor_c,
+-                    self.vocab_size,
+-                )
+-
+-        if hidden_states.ndim == 3:
+-            hidden = self.hidden_projection(
+-                hidden_states.reshape(-1, hidden_states.shape[-1])
+-            ).view(*hidden_states.shape[:-1], -1)
+-        else:
+-            hidden = self.hidden_projection(hidden_states)
+-        return _score_edges(
+-            self.predecessor_codebook,
+-            self.successor_codebook,
+-            candidate_ids,
+-            unary_logits,
+-            hidden,
+-            anchor_token_ids,
+-            self.top_k,
+-            self.vocab_size,
+-            self._lookup,
+-            sharded_start=self.vocab_start if self.shard_codebooks else None,
+-        )
+-
+-    def _lookup(self, table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+-        if self.shard_codebooks:
+-            return _lookup_sharded_rows(table, ids, self.vocab_start)
+-        return _lookup_rows(table, ids)
++        b=candidate_ids.shape[0]
++        pair=torch.ops.vllm.w4_island_lookup(self.successor_codebook,self.predecessor_codebook,candidate_ids,anchor_token_ids)
++        hidden=self.hidden_projection(hidden_states.reshape(-1,2048)).view(b,7,256)
++        return unary_logits[:,:,None]+torch.einsum('blpr,blcr->blpc',pair[1]*hidden[:,:,None],pair[0])
+ 
+     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+         expected_shape = (self.vocab_size, param.shape[1])
+@@ -1638,6 +1496,7 @@
+         context_states: torch.Tensor,
+         context_positions: torch.Tensor,
+         *,
++        ready_norm=None,
+         out_k: torch.Tensor | None = None,
+         out_v: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+@@ -1667,7 +1526,7 @@
+             nkv = self._num_kv_heads
+             if self._fused_kv_weight is None:
+                 self._fuse_dense_kv_weight(context_states.dtype, context_states.device)
+-            normed_context_states = self._normalize_context_states(context_states)
++            normed_context_states = ready_norm if ready_norm is not None else self._normalize_context_states(context_states)
+             packed_kv = getattr(self, "_sm70_fused_kv_m8_packed", None)
+             if (
+                 packed_kv is None
+@@ -1991,6 +1850,10 @@
+             )
+ 
+         selector = self.model.candidate_selector
++        if hidden_states.shape == (7,2048) and selector.top_k == 16:
++            from post import candidates
++            assert unquantized_head and self.output_multiplier == 1 and self.final_logit_softcapping is None
++            return candidates(self.lm_head._sm70_bounded_head_ref(),hidden_states)
+         draft_topk_fn = getattr(
+             self.lm_head,
+             "maybe_get_sm70_dflash2_draft_topk",

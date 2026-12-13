@@ -1,0 +1,108 @@
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -8,6 +8,9 @@
+ from typing import Any
+ 
+ import torch
++import mirror_mlp
++import spark_moe
++import spark_runtime
+ from torch import nn
+ 
+ from vllm._sm70_flashnext_prefill_ops import maybe_fused_moe_router_shared_prefill
+@@ -505,6 +508,7 @@
+         torch.Tensor | tuple[torch.Tensor, torch.Tensor | None],
+         torch.Tensor,
+     ]:
++        spark = not hc_sequence_parallel and is_sm70_decode_graph_compiling()
+         attn_hc = self.attn_hyper_connection
+         if self.ple is not None:
+             from .ple_layer import snapshot_ple_diagnostic
+@@ -549,8 +553,15 @@
+                 hidden_states, self.ple.prefix + ":09_after_add", diagnostic
+             )
+ 
+-        # Fuse a pending combine with this HC module's mix when possible.
+-        if prev_block_output is not None and prev_injection is not None:
++        # Inside this interval the preceding mirrored operator has computed
++        # our complete HC, in the same order and with the original row owners.
++        if hc_sequence_parallel and mirror_mlp.FIRST < self.layer_idx <= mirror_mlp.STOP:
++            block_input, injection = prev_block_output, prev_injection
++        elif spark and self.layer_idx >= 2:
++            hidden_states, block_input, injection = spark_runtime.mix(
++                attn_hc, hidden_states, prev_block_output, prev_injection, 2*self.layer_idx
++            )
++        elif prev_block_output is not None and prev_injection is not None:
+             combine_and_mix = (
+                 attn_hc.sequence_parallel_combine_and_mix
+                 if hc_sequence_parallel
+@@ -636,15 +647,23 @@
+         else:
+             raise ValueError("Invalid layer_type")
+ 
++        if hc_sequence_parallel and mirror_mlp.FIRST <= self.layer_idx < mirror_mlp.STOP:
++            return mirror_mlp.segment(hidden_states, attn_out, injection, self.layer_idx)
++
+         mlp_hc = self.mlp_hyper_connection
+-        mlp_mix = (
+-            mlp_hc.sequence_parallel_combine_and_mix
+-            if hc_sequence_parallel
+-            else mlp_hc.combine_and_mix
+-        )
+-        hidden_states, block_input, injection = mlp_mix(
+-            hidden_states, attn_out, injection
+-        )
++        if spark:
++            hidden_states, block_input, injection = spark_runtime.mix(
++                mlp_hc, hidden_states, attn_out, injection, 2*self.layer_idx+1
++            )
++        else:
++            mlp_mix = (
++                mlp_hc.sequence_parallel_combine_and_mix
++                if hc_sequence_parallel
++                else mlp_hc.combine_and_mix
++            )
++            hidden_states, block_input, injection = mlp_mix(
++                hidden_states, attn_out, injection
++            )
+         if hc_sequence_parallel:
+             block_input = block_input[: positions.shape[-1]]
+         if aux_out is not None and aux_tap_mode == "mlp_input":
+@@ -653,6 +672,8 @@
+ 
+                 block_input = hc_sequence_snapshot(block_input)
+             aux_out.append(block_input)
++        if not hc_sequence_parallel and is_sm70_decode_graph_compiling():
++            return hidden_states, spark_moe.decode(block_input, self.layer_idx), injection
+         mlp_out = (
+             self.mlp.forward_partials(
+                 block_input, hc_sequence_parallel=hc_sequence_parallel
+@@ -1808,6 +1829,8 @@
+             method = getattr(module, "quant_method", None)
+             if method is not None and method is not previous.get(module):
+                 method.process_weights_after_loading(module)
++        # End the loader's temporary ownership of the original dense banks.
++        del previous
+         from vllm._sm70_flashnext_prefill_ops import prepack_shared_expert_weights
+ 
+         prepack_shared_expert_weights(self.model)
+@@ -1848,6 +1871,10 @@
+                 self.model.start_layer
+             ].attn_hyper_connection.hc_norm.weight.device
+             prepare_hc_prefill_peer_runtime(self.vllm_config, hc_device)
++            mirror_mlp.prepare(self.model)
++            spark_moe.prepare(self.model)
++            from aux_warm import warm
++            warm()
+ 
+     def prepare_sm70_decode_graph_model(self) -> bool:
+         """Create the shared-weight decode compiler just before graph capture.
+@@ -1922,6 +1949,8 @@
+                     )
+                 object.__setattr__(self, "_hc_prefill_sequence_model", view)
+             backbone = self._hc_prefill_sequence_model
++            from ferry_runtime import begin_sp
++            begin_sp(self.model.layers[1].ple)
+         from .sm70_hcx import (
+             hc_prefill_sequence_parallel_active,
+             hc_prefill_sequence_parallel_context,

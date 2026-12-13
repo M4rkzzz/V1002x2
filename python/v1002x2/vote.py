@@ -1,13 +1,17 @@
 import ctypes as ct
-import os
-from pathlib import Path
 import torch
-from ._loader import load_lib
+try:
+    from ._loader import load_lib, resolve_build_dir
+except ImportError:
+    from _loader import load_lib, resolve_build_dir
 lib=load_lib('branch.so')
 lib.verify.argtypes=[ct.c_int]*3+[ct.c_void_p]*8
 
 def elect(lm,h,ids):
-    from branch_runtime import state
+    if __package__:
+        from .branch_runtime import state
+    else:
+        from branch_runtime import state
     from vllm.distributed import tensor_model_parallel_all_gather
     assert lm.logits_processor.soft_cap is None and lm.logits_processor.scale==1.
     pair=lm._sm70_target_head.maybe_get_sm70_lm_head_top1_pair(h)
@@ -21,7 +25,7 @@ def elect(lm,h,ids):
 
 if __name__=='__main__':
     import numpy as np
-    base=Path(os.environ.get('V1002X2_TREE_PLAN_DIR', '.'));ref=ct.CDLL(str(base.resolve()/'branch.so'));ref.verify.argtypes=lib.verify.argtypes
+    base = resolve_build_dir()
     torch.manual_seed(71);n=5040
     plan=torch.from_numpy(np.fromfile(base/'table.u8',np.uint8)).cuda();lim=torch.randint(1,9,(n,),device='cuda',dtype=torch.int32)
     val=torch.randn(n,4,8,device='cuda').round();val[:200,2,3]=torch.nan;val[200:400,:,0]=-torch.inf
@@ -32,9 +36,13 @@ if __name__=='__main__':
     for size in [4,8]:
         chosen=t.view(n,8).gather(1,parent);ids=torch.where((win[:,None]>>rows)&1!=0,chosen,(chosen+rows+1)%248320)
         if size==4:ids=ids.int()
-        def run(kernel,x):
+        def run(verify,x):
             pkt=torch.zeros(n,34,device='cuda',dtype=torch.int32);out=torch.empty(n,8,device='cuda',dtype=torch.int64);count=torch.empty_like(lim)
-            assert kernel.verify(n,size,x.element_size(),*(z.data_ptr() for z in (ids,plan,x,lim,pkt,out,count)),torch.cuda.current_stream().cuda_stream)==0
+            assert verify(n,size,x.element_size(),*(z.data_ptr() for z in (ids,plan,x,lim,pkt,out,count)),torch.cuda.current_stream().cuda_stream)==0
             return pkt,out,count
-        assert all(torch.equal(a,b) for a,b in zip(run(ref,t),run(lib,p)))
+        lib.verify_ids.argtypes = lib.verify.argtypes
+        elected = run(lib.verify, p)
+        for target in (t, t.int()):
+            reference = run(lib.verify_ids, target)
+            assert all(torch.equal(a,b) for a,b in zip(reference, elected))
     print('rank election verified 10080 plans incl. ties, first NaN, -inf, both id widths')

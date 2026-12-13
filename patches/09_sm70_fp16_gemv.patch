@@ -1,0 +1,20 @@
+--- a/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
++++ b/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
+@@ -1674,14 +1674,10 @@
+                 and getattr(child, "bias", None) is None
+                 and hasattr(torch.ops._C, "fp8_qpn8_dispatch_sm70_out")
+             ):
+-                codes, scales = prepare_row_group_int8_qpn8_weight(out_w)
+-                child.register_buffer(
+-                    "_sm70_qwen4_out_qpn8_codes", codes, persistent=False
+-                )
+-                child.register_buffer(
+-                    "_sm70_qwen4_out_qpn8_scales", scales, persistent=False
+-                )
+                 out_count += 1
++    assert (gdn_count,qsa_count,out_count)==(30,10,40)
++    print(f'[shoal] rank={torch.cuda.current_device()} skipped={out_count} bytes={out_count*(2048*1024+8*2048*2)}',flush=True)
++    out_count=0
+     if gdn_count or qsa_count or out_count:
+         logger.info_once(
+             "Prepared SM70 Qwen4 H=2048 K=128 signed-INT8 QPN8 decode buffers "

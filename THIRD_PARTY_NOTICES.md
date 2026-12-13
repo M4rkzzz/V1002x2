@@ -12,3 +12,5 @@ Certain kernel designs, runtime ABI hooks, and low-level Volta (`sm_70`) pattern
 3. **v100-skinny** — MIT License  
    Copyright (c) 2026 v100-skinny contributors  
    Applies to Volta NVFP4 / `sm_70` MoE and head kernel layout conventions referenced in `csrc/moe_sm70/{front.cu,rill.cu}` and `csrc/dflash2_ple/head.cu`.
+
+The unified diffs in `patches/` include context from the target 1Cat-vLLM release. Upstream code remains subject to its original license and notices. The overlay and extracted device code are generated locally from the user’s installation.

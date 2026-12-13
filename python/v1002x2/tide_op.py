@@ -3,7 +3,10 @@ from pathlib import Path
 import ctypes as ct
 import torch
 
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 lib=load_lib('flow.so')
 lib.launch.argtypes=[ct.c_int,ct.c_int,ct.c_int]+[ct.c_void_p]*4
 

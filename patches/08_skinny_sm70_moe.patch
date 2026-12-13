@@ -1,0 +1,54 @@
+--- a/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
+@@ -51,6 +51,7 @@
+     num_experts: int,
+     inter_dim: int,
+     hidden_dim: int,
++    mode: int,
+ ) -> dict[str, torch.Tensor]:
+     """Lazily grow per-device workspace buffers for skinny_moe_qpn_prefill_sm70."""
+     ws = _SKINNY_PREFILL_WS.get(device)
+@@ -78,7 +79,10 @@
+     _ensure_1d("tile_count", max_tiles, torch.int32)
+     _ensure_1d("num_tiles", 1, torch.int32)
+     _ensure_1d("act_flat", num_slots * inter_dim, torch.float16)
+-    _ensure_1d("accum_f32", n_slices * num_tokens * 128, torch.float32)
++    if mode == 3:
++        _ensure_1d("inverse", num_slots, torch.int32)
++    else:
++        _ensure_1d("accum_f32", n_slices * num_tokens * 128, torch.float32)
+     return ws
+ 
+ 
+@@ -970,16 +974,18 @@
+             shared_gate_logits.contiguous() if shared_gate_logits is not None else None
+         )
+ 
++        import w3moe
++        mode = getattr(self, "_w13_scale_mode", self._scale_mode)
+         ws = _get_skinny_prefill_ws(
+             x_c.device,
+             num_tokens,
+             num_slots,
+             num_experts,
+             inter_dim,
+-            hidden_dim,
++            hidden_dim, mode if w3moe.lib is not None else 0,
+         )
+         ws_act = ws["act_flat"][: num_slots * inter_dim].view(num_slots, inter_dim)
+-        torch.ops._C.skinny_moe_qpn_prefill_sm70(
++        w3moe.apply(
+             out_c,
+             x_c,
+             ids_c,
+@@ -1000,8 +1006,8 @@
+             ws["tile_count"],
+             ws["num_tiles"],
+             ws_act,
+-            ws["accum_f32"],
+-            getattr(self, "_w13_scale_mode", self._scale_mode),
++            ws["inverse"] if mode == 3 and w3moe.lib is not None else ws["accum_f32"],
++            mode,
+             sh_c,
+             gl_c,
+             scale_0125,

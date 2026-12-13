@@ -1,6 +1,9 @@
 import ctypes as C
 import torch
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 _lib=load_lib('shoal.so')
 _lib.launch.argtypes=[C.c_int]+[C.c_void_p]*4
 _seen=set()

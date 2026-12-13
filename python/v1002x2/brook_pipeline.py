@@ -4,7 +4,10 @@ from pathlib import Path
 import sm70_2x2_ar as ar
 import torch
 
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 _phase=load_lib('brook.so').brook_stage
 _phase.argtypes=[ct.c_void_p]*4
 

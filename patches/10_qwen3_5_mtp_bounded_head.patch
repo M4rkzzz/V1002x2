@@ -1,0 +1,88 @@
+--- a/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
++++ b/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
+@@ -49,7 +49,7 @@
+     from vllm.config import VllmConfig
+ 
+ logger = init_logger(__name__)
+-KEEP = 128
++KEEP = 32
+ _CANDIDATE_TOPK_KEEP = 128
+ _MAX_BOUNDED_ROWS = 64
+ 
+@@ -234,12 +234,13 @@
+ 
+ 
+ @triton.jit
+-def _certify(Gathered, Flags, GlobalPairs, Ranks: tl.constexpr):
++def _certify(Gathered, Flags, GlobalPairs, Ranks: tl.constexpr, RankMajor: tl.constexpr=False):
+     row = tl.program_id(0)
+     ranks = tl.arange(0, Ranks)
+-    value = tl.load(Gathered + row * Ranks * 3 + ranks * 3)
+-    ids = tl.load(Gathered + row * Ranks * 3 + ranks * 3 + 1).to(tl.int32)
+-    cutoff = tl.load(Gathered + row * Ranks * 3 + ranks * 3 + 2)
++    idx = (ranks * 8 + row) * 3 if RankMajor else row * Ranks * 3 + ranks * 3
++    value = tl.load(Gathered + idx)
++    ids = tl.load(Gathered + idx + 1).to(tl.int32)
++    cutoff = tl.load(Gathered + idx + 2)
+     best = tl.max(value, 0)
+     best_id = tl.min(tl.where(value == best, ids, 2147483647), 0)
+     valid = (
+@@ -707,6 +708,9 @@
+     coarse, norms, upper, ids = _proposal(
+         x, codes, scales, coefficients, native_policy, return_upper=return_upper
+     )
++    if rows==8 and torch.cuda.is_current_stream_capturing() and not getattr(_bounded_pair,'logged',False):
++        _bounded_pair.logged=True
++        print(f'[keep] rank={torch.cuda.current_device()} keep={KEEP} draft={_CANDIDATE_TOPK_KEEP}',flush=True)
+     scores = torch.empty(rows, KEEP, device=x.device, dtype=torch.float16)
+     torch.ops._C.sm70_fp16_candidate_scores_out(scores, x, weight, ids, True)
+     packet = torch.empty(rows, 3, device=x.device, dtype=torch.float32)
+@@ -723,10 +727,15 @@
+         max(32, triton.next_power_of_2(KEEP)),
+         num_warps=2 if KEEP > 32 else 1,
+     )
+-    gathered = _gather_bounded_packet(packet)
+     flags = torch.empty(rows, device=x.device, dtype=torch.int32)
+     global_pairs = torch.empty((rows, 2), device=x.device, dtype=torch.float32)
+-    _certify[(rows,)](gathered, flags, global_pairs, gathered.size(1) // 3, num_warps=1)
++    if rows==8:
++        gathered = tensor_model_parallel_all_gather(packet, dim=0)
++        assert gathered.shape==(32,3)
++        _certify[(8,)](gathered, flags, global_pairs, 4, True, num_warps=1)
++    else:
++        gathered = _gather_bounded_packet(packet)
++        _certify[(rows,)](gathered, flags, global_pairs, gathered.size(1) // 3, num_warps=1)
+     dense = coarse
+     torch.ops._C.sm70_fp16_masked_head_out(dense, x, weight, flags, True)
+     tiles = triton.cdiv(vocab, 1024)
+@@ -978,6 +987,9 @@
+             head.weight.detach(), self.native_ops
+         )
+         head.weight._sm70_shared_qpn8 = (codes, scales)
++        from draft4 import pack
++        self._draft4=pack(head.weight.detach())
++        self._draft4_seen=False
+         head._sm70_bounded_head_ref = weakref.ref(self)
+         self.register_buffer("codes", codes, persistent=False)
+         self.register_buffer("scales", scales, persistent=False)
+@@ -1099,6 +1111,20 @@
+         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
+         from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
+ 
++        if rows==7 and k_req==16:
++            from draft4 import project
++            coarse=x_2d.new_empty(7,62080)
++            project(x_2d,coarse,self._draft4)
++            _,ids64=compact_half_topk(coarse)
++            logits=x_2d.new_empty((7,64),dtype=torch.float32)
++            indexed_fp32_logits(x_2d,self.weight,ids64,logits)
++            vals=logits.new_empty((7,16));ids=ids64.new_empty((7,16))
++            torch.ops._C.sm70_small_topk_f32_out(logits,ids64,vals,ids,16,int(self.start))
++            if not self._draft4_seen and torch.cuda.is_current_stream_capturing():
++                self._draft4_seen=True
++                print(f'[draft4] rank={torch.cuda.current_device()} width=64 bytes=71516160',flush=True)
++            return vals,ids
++
+         is_row_group_int8 = self.scales.ndim == 2 and self.scales.size(0) > 1
+         is_row_group_int8_k2048 = x_2d.size(1) == 2048 and is_row_group_int8
+ 

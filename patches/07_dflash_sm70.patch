@@ -1,0 +1,68 @@
+--- a/vllm/model_executor/models/dflash_sm70.py
++++ b/vllm/model_executor/models/dflash_sm70.py
+@@ -495,6 +495,35 @@
+ _MLP_GATE_UP_LAYERS: dict[str, weakref.ReferenceType[nn.Module]] = {}
+ 
+ 
++"""Compiled DFlash2 M=8. Keep the original 4 x 512 K order and original SiLU op."""
++from tide_op import gemm as _tide_gemm, pack as _tide_pack
++
++_tide_seen=set()
++def unpack_gate(w):
++    return w.view(96,256,2,4,4,8).permute(0,3,2,4,1,5).contiguous().view(3072,2048)
++
++@torch.no_grad()
++def pack_gates(layers):
++    assert len(layers)==5
++    for layer in layers:
++        w=layer.mlp.gate_up_proj.weight
++        z=_tide_pack(w)
++        assert torch.equal(unpack_gate(z).view(torch.int16),w.view(torch.int16))
++        w.copy_(z.view_as(w))
++    print(f'[pack5] rank={torch.cuda.current_device()} exact=5 capture_bytes_removed=62914560',flush=True)
++
++def _gate_m8(inp,weight,layer_key):
++    ptr=weight.data_ptr();capturing=torch.cuda.is_current_stream_capturing()
++    y=inp.new_empty((8,3072));_tide_gemm(inp,weight,y)
++    if (ptr,capturing) not in _tide_seen:
++        if not capturing:
++            base=torch.mm(inp,unpack_gate(weight).t())
++            assert torch.equal(base.view(torch.int16),y.view(torch.int16))
++        print(f'[tide] rank={weight.device.index} key={layer_key} ptr={ptr} capture={int(capturing)} mode=4 order=0123',flush=True)
++        _tide_seen.add((ptr,capturing))
++    return y
++
++
+ def _dflash2_mlp_gate_up_silu_op(
+     x: torch.Tensor,
+     gate_up_weight: torch.Tensor,
+@@ -502,6 +531,7 @@
+     pre_scaled: bool,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     rows = x.numel() // x.shape[-1]
++    if rows!=8:gate_up_weight=unpack_gate(gate_up_weight)
+     if (
+         x.ndim == 2
+         and 9 <= rows <= 64
+@@ -528,6 +558,9 @@
+         )
+         return out, scales
+     inp = x if pre_scaled else (x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
++    if inp.shape == (8, 2048) and gate_up_weight.shape == (3072, 2048):
++        assert pre_scaled and inp.is_contiguous() and inp.dtype == torch.float16
++        return dflash_silu_and_mul_sm70(_gate_m8(inp, gate_up_weight, layer_key))
+     ref = _MLP_GATE_UP_LAYERS.get(layer_key)
+     gu = ref() if ref is not None else None
+     if gu is not None:
+@@ -594,7 +627,10 @@
+         ):
+             if not torch.compiler.is_compiling() and x.shape[0] <= 8:
+                 inp = x if pre_scaled else (x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+-                gate_up, _ = gu(inp)
++                if x.shape[0]==8:
++                    gate_up, _ = gu(inp) # channel-FP8 dispatch uses codes and scales
++                else:
++                    gate_up=torch.mm(inp,unpack_gate(gu.weight).t())
+                 return dflash_silu_and_mul_sm70(gate_up)
+             return torch.ops.vllm.sm70_dflash2_mlp_gate_up_silu(
+                 x, gu.weight, self._sm70_layer_key, bool(pre_scaled)

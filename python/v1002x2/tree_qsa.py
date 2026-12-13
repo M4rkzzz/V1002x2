@@ -4,7 +4,10 @@ from pathlib import Path
 
 import torch
 
-from ._loader import load_lib
+try:
+    from ._loader import load_lib
+except ImportError:
+    from _loader import load_lib
 _lib = load_lib('libtree_qsa.so')
 _lib.run.argtypes = [ct.c_void_p] * 3
 _banks = {}
@@ -55,7 +58,10 @@ class Bank:
 
 
 def forward(layer, qkv, side, positions, meta, output, bucket):
-    from branch_runtime import state
+    if __package__:
+        from .branch_runtime import state
+    else:
+        from branch_runtime import state
 
     idx = layer.indexer
     raw, comp = idx._metadata()
@@ -91,5 +97,8 @@ def publish10(s):
 
 
 def commit():
-    from branch_runtime import state
+    if __package__:
+        from .branch_runtime import state
+    else:
+        from branch_runtime import state
     publish10(state())
