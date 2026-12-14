@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Volta (sm_70) CUDA/C++ build script for V1002x2 (Tree7 v2 + Waves 2-12B)
+# Unified Volta (sm_70) CUDA/C++ build script for V1002x2 (Tree7 v2/v1.3 + Waves 2-12B)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,10 +28,12 @@ build_so hc_up.so "$ROOT_DIR/csrc/comm_2x2/spark_arc/hc_up.cu"
 build_so loom.so "$ROOT_DIR/csrc/comm_2x2/spark_arc/loom.cu"
 build_so brook.so "$ROOT_DIR/csrc/comm_2x2/brook/brook.cu" -L"$CUDA_HOME/lib64/stubs" -lcuda
 
-# 2. Tree7 v2 + Wave 2 Lossless Speculative Verifier
+# 2. Tree7 v2 + Stochastic Top-K v1.3 Lossless Speculative Verifier
 build_so prism.so "$ROOT_DIR/csrc/tree7/prism.cu"
 build_so branch.so "$ROOT_DIR/csrc/tree7/branch.cu"
 build_so twine.so "$ROOT_DIR/csrc/tree7/twine.cu"
+build_so libbranch_v13.so "$ROOT_DIR/csrc/tree7/branch_v13.cu" -Xlinker -z -Xlinker defs
+build_so libtree_topk_tp4.so "$ROOT_DIR/csrc/tree7/tree_verify_topk_tp4.cu" -Xlinker -z -Xlinker defs
 
 echo "[V1002x2] Building libtree_qsa.so ..."
 "$NVCC" "${COMMON_FLAGS[@]}" -c "$ROOT_DIR/csrc/tree7/tree_qsa/tree_prism.cu" -o "$BUILD_DIR/tree_prism.o"

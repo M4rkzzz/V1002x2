@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Example launch template for 4x Tesla V100-SXM2 (2+2 NV6 topology) with 1Cat-vLLM + V1002x2 (v0.5.0 / Waves 1-12B)
+# Example launch template for 4x Tesla V100-SXM2 (2+2 NV6 topology) with 1Cat-vLLM + V1002x2 (v0.6.0 / Tree7 Top-20 v1.3 + Waves 1-12B)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +47,8 @@ export DSH_QSA_ADDRESS="${DSH_QSA_ADDRESS:-1}"
 export DSH_QSA_PREFILL_MODE="${DSH_QSA_PREFILL_MODE:-4}"
 export AR2X2_ENABLE=1
 export AR2X2_HC_FUSE="${AR2X2_HC_FUSE:-0}"
+export TREE7_STOCHASTIC_TOPK="${TREE7_STOCHASTIC_TOPK:-1}"
+export TREE7_QUALIFY="${TREE7_QUALIFY:-0}"
 
 # IMPORTANT: If the first startup triggers cold torch.compile ("saved AOT compiled function"),
 # restart once so all 4 ranks hit "Directly load AOT compilation" before benchmarking.

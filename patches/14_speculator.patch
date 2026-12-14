@@ -1,25 +1,38 @@
 --- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
-@@ -570,6 +570,8 @@
+@@ -522,6 +522,9 @@
+     _cached_candidate_scores: torch.Tensor | None = None
+     _sparse_target_fn: Any = None
+ 
++    def sample_tree_random(self, model, hidden, batch, ring):
++        return self._sample_tree(self, model, hidden, batch, self._branch, ring)
++
+     def try_sample_target(
+         self,
+         model,
+@@ -570,6 +573,12 @@
  
      def __init__(self, vllm_config: VllmConfig, device: torch.device):
          super().__init__(vllm_config, device)
 +        import branch_runtime
 +        branch_runtime.init(device)
++        self._branch = branch_runtime.state()
++        if self._branch.dynamic:
++            from tree_topk_tp4 import sample
++            self._sample_tree = sample
          self._sm70_dflash2_policy = (
              capture_sm70_dflash2_config(vllm_config) or Sm70DFlash2Config()
          )
-@@ -1223,6 +1225,9 @@
+@@ -1223,6 +1232,8 @@
                          self._context_aux_buf[:num_tokens]
                      )
                      self.hidden_states[:num_tokens].copy_(combined)
 +                if num_tokens==8:
-+                    from branch_runtime import state
-+                    state().context(self.hidden_states[:8])
++                    self._branch.context(self.hidden_states[:8])
                  all_k, all_v = self.model.model.compute_context_kv(
                      self.hidden_states[:num_tokens],
                      self._context_target_positions[:num_tokens],
-@@ -1264,15 +1269,29 @@
+@@ -1264,15 +1275,28 @@
                              dim=-1,
                              out=self._context_aux_buf[:num_tokens],
                          )
@@ -28,13 +41,12 @@
 -                        )
 -                        self.hidden_states[:num_tokens].copy_(combined)
 +                        if num_tokens == 8:
-+                            from branch_runtime import state
 +                            from vllm.distributed.parallel_state import get_tp_group
 +                            from predraft import context
 +                            model=self.model.model
 +                            local=model.fc(self._context_aux_buf[:8]);raw=get_tp_group().all_gather(local.contiguous(),dim=0)
 +                            assert raw.shape==(32,512) and raw.dtype==torch.float16 and raw.is_contiguous()
-+                            tree=state();tree.route('context');norm=model.hidden_norm
++                            tree=self._branch;tree.route('context');norm=model.hidden_norm
 +                            ready=torch.empty_like(self.hidden_states[:8])
 +                            rc=context(raw,tree.path,tree.count,norm.weight,self.hidden_states[:8],ready,norm.variance_epsilon,torch.cuda.current_stream().cuda_stream)
 +                            assert rc==0,rc
@@ -54,7 +66,7 @@
                          compute_fn(
                              self.hidden_states[:num_tokens],
                              cg_pos[:num_tokens],
-@@ -1399,6 +1418,8 @@
+@@ -1399,6 +1423,8 @@
                  with torch.cuda.graph(combined, pool=pool):
                      self.model.model.store_context_kv(all_k, all_v, slots)
                      for gid, builder in builders:
@@ -63,7 +75,7 @@
                          bt = self.block_tables.input_block_tables[gid][:num_reqs]
                          sl = self.input_buffers.seq_lens[:num_reqs]
                          qsl = self.input_buffers.query_start_loc[: num_reqs + 1]
-@@ -1616,6 +1637,16 @@
+@@ -1616,6 +1642,16 @@
                  group_dcp = bt._dcp_sharded[gid]
                  group_cp_size = bt.cp_size if group_dcp else 1
                  group_cp_rank = bt.cp_rank if group_dcp else 0
@@ -80,7 +92,7 @@
                  prepare_dflash_inputs(
                      self.input_buffers,
                      query_slot_mappings[gid],
-@@ -2036,6 +2067,26 @@
+@@ -2036,6 +2072,26 @@
              num_warps=1,
          )
  
@@ -107,7 +119,7 @@
      def _generate_draft(
          self,
          num_reqs: int,
-@@ -2063,7 +2114,7 @@
+@@ -2063,7 +2119,7 @@
              num_reqs, self.draft_block, self.selector_top_k
          )
          unary_logits = unary_logits.view_as(candidate_ids)
@@ -116,13 +128,12 @@
          scores = self.model.model.candidate_selector(
              candidate_ids,
              unary_logits,
-@@ -2135,6 +2186,9 @@
+@@ -2135,6 +2191,8 @@
          if self.draft_logits is not None:
              self._cache_draft_logits(candidate_ids, num_sample)
          self._apply_lookup(num_reqs)
 +        if num_reqs==1 and self.draft_block==7:
-+            from branch_runtime import state
-+            state().propose(candidate_ids,scores,self.draft_tokens[0,:7])
++            self._branch.propose(candidate_ids,scores,self.draft_tokens[0,:7])
          req_states = getattr(self, "_req_states", None)
          req_draft_tokens = (
              getattr(req_states, "draft_tokens", None)

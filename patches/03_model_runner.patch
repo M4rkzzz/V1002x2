@@ -1,6 +1,29 @@
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
-@@ -573,6 +573,12 @@
+@@ -18,6 +18,7 @@
+ """
+ 
+ import contextlib
++import os as _tree_os
+ import functools
+ import gc
+ import time
+@@ -439,6 +440,14 @@
+         self._active_penalty_req_ids: set[str] = set()
+         self._req_greedy_fastpath_ok = np.zeros(self.max_num_reqs, dtype=np.bool_)
+         self._non_greedy_fastpath_req_ids: set[str] = set()
++        self._t40_switch = _tree_os.getenv('TREE7_STOCHASTIC_TOPK') == '1'
++        self._tree_random = {} if self._t40_switch else None
++        self._branch = self.speculator._branch
++        self._late = self._branch.late
++        if self._t40_switch:
++            from tree_topk_tp4 import available, entry
++            self._tree_available, self._tree_entry = available, entry
++        self._t40_trace = {} if _tree_os.getenv('TREE7_QUALIFY') == '1' else None
+         self._uniform_input_meta_cache: dict[
+             tuple[int, int, int, bool],
+             tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray],
+@@ -573,6 +582,12 @@
                      loaded_cuda_model_storage({"target": self.model}),
                  )
                  self.speculator.load_model(self.model)
@@ -13,7 +36,7 @@
                  if self.vllm_config.kernel_config.qsa_host_kv_active:
                      before, after = reclaim_cpu_allocator_pages()
                      logger.info(
-@@ -1275,6 +1281,7 @@
+@@ -1275,6 +1290,7 @@
              self._ple_offload_connector.release_outputs()
          self._capture_sm70_greedy_verify_graphs()
          self._capture_exec_meta_graphs()
@@ -21,7 +44,7 @@
          torch.accelerator.empty_cache()
          # Freeze long-lived startup objects (weights, modules, CUDA graphs,
          # Triton caches) so Python cyclic GC never scans them during decode.
-@@ -1454,13 +1461,20 @@
+@@ -1454,13 +1470,19 @@
                      cu_buf = cu_base[: num_reqs + 1]
                      g = torch.cuda.CUDAGraph()
                      with torch.cuda.graph(g, pool=greedy_pool, stream=gc_ctx.stream):
@@ -44,18 +67,99 @@
 +                                self.num_speculative_steps,
 +                            )
 +                    if num_reqs==1 and rows_per_req==8:
-+                        from branch_runtime import state
-+                        state().capture_publish(gc_ctx.stream)
++                        self._branch.capture_publish(gc_ctx.stream)
                      captured_entries[num_reqs] = _Sm70GreedyVerifyGraphEntry(
                          graph=g,
                          out_sampled=g_sampled,
-@@ -2929,6 +2943,14 @@
+@@ -1903,8 +1925,15 @@
+         req_idx = self.req_states.remove_request(req_id)
+         if req_idx is None:
+             return False
++        if self._t40_trace is not None and req_id in self._t40_trace:
++            hits, peak, mixed, interleave, resumed = self._t40_trace.pop(req_id)
++            print('[T40]',get_tp_group().rank_in_group,req_id,int(self._t40_switch),hits,peak,mixed,interleave,resumed,flush=True)
+         self._active_prompt_logprobs_req_ids.discard(req_id)
+         self._active_penalty_req_ids.discard(req_id)
++        if self._tree_random is not None:
++            self._tree_random.pop(req_id, None)
++            self._late.remove(self._branch, req_id, self._tree_random,
++                              self.req_states.req_id_to_index, self._req_greedy_fastpath_ok)
+         self._non_greedy_fastpath_req_ids.discard(req_id)
+         self._req_greedy_fastpath_ok[req_idx] = False
+         self.model_state.remove_request(req_idx)
+@@ -2030,6 +2059,18 @@
+                         self.sampler.bad_words_state.num_bad_words.np[req_index]
+                     )
+                 )
++                if self._tree_random is not None and sampling_params.temperature > 0:
++                    from tree_topk_tp4 import policy
++                    opts = policy(sampling_params, (
++                        self.num_speculative_steps == 7 and not self.use_pp
++                        and self.lora_config is None and not self.sampler.compute_nans
++                        and int(self.sampler.sampling_states.num_logprobs[req_index]) == NO_LOGPROBS
++                        and int(self.sampler.logprob_token_ids_state.num_token_ids.np[req_index]) == 0
++                        and not self.sampler.logit_bias_state.use_logit_bias[req_index]
++                        and not self.sampler.penalties_state.use_penalty[req_index]
++                        and not self.sampler.bad_words_state.num_bad_words.np[req_index]), req_id)
++                    if opts is not None:
++                        self._tree_random[req_id] = opts
+                 self._req_greedy_fastpath_ok[req_index] = greedy_ok
+                 if not greedy_ok:
+                     self._non_greedy_fastpath_req_ids.add(req_id)
+@@ -2044,6 +2085,9 @@
+                 self._non_greedy_fastpath_req_ids.add(req_id)
+ 
+         if scheduler_output.scheduled_new_reqs:
++            if self._t40_switch:
++                self._late.admit(self._branch, self.req_states.req_id_to_index,
++                                 self.req_states.draft_tokens)
+             self.req_states.apply_staged_writes()
+             self.model_state.apply_staged_writes()
+             self._sync_exec_meta_prefill_len_and_rope()
+@@ -2592,7 +2636,31 @@
+         cached_logits = None
+         # The sparse target path projects with the base lm_head, so batches
+         # with an active LoRA request use dense LoRA-aware logits instead.
+-        if input_batch.num_draft_tokens > 0 and not (
++        if self._t40_trace is not None:
++            many = input_batch.num_reqs > 1
++            mixed = many and bool(np.any(input_batch.is_prefilling_np)) and not bool(np.all(input_batch.is_prefilling_np))
++            if mixed and input_batch.num_reqs == 2:
++                d, p = sorted(range(2), key=lambda i: input_batch.is_prefilling_np[i])
++                owner = input_batch.req_ids[d]
++                discarded = self._t40_switch and self._late.discarded == (owner, 'random')
++                if int(input_batch.num_scheduled_tokens[d]) == 8 and input_batch.num_draft_tokens == 7:
++                    print('[T40-pair]',get_tp_group().rank_in_group,owner,input_batch.req_ids[p],
++                          int(discarded),flush=True)
++            for rid in input_batch.req_ids:
++                counters = self._t40_trace.setdefault(rid, [0, 0, 0, 0, 0])
++                counters[1] = max(counters[1], input_batch.num_reqs)
++                counters[2] += int(mixed)
++                counters[3] += int(mixed and counters[0] > 0)
++        if self._tree_random and input_batch.num_draft_tokens and self._branch.stochastic is not None:
++            # Once a branched plan was used, a linear rejection sampler is not a fallback.
++            if self._t40_trace is not None:
++                record = self._t40_trace[input_batch.req_ids[0]]
++                record[0] += 1
++                record[4] += int(record[3] > 0)
++            sampled, cnt = self.speculator.sample_tree_random(self.model, sample_hidden_states, input_batch, self._sm70_greedy_verify_graphs[1])
++            sampler_output = SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None,
++                                           num_nans=None, num_sampled=cnt)
++        elif input_batch.num_draft_tokens > 0 and not (
+             self.lora_config is not None
+             and self.lora_state.lora_ids[input_batch.idx_mapping_np].any()
+         ):
+@@ -2929,6 +2997,18 @@
                  and self._exec_meta_supported_static()
              )
  
 +            step8=(batch_desc.cg_mode==CUDAGraphMode.FULL and uniform_tok_count==8
 +                   and scheduler_output.total_num_scheduled_tokens==8
 +                   and batch_desc.num_tokens==8 and bool(scheduler_output.scheduled_spec_decode_tokens))
++            if self._tree_random or self._late.pending:
++                self._late.bind(self._branch, scheduler_output.num_scheduled_tokens,
++                                scheduler_output.scheduled_spec_decode_tokens, step8,
++                                self.req_states.req_id_to_index, self.req_states.draft_tokens)
 +            recording_step=step8 and self._w2_step is None
 +            if recording_step:
 +                import step
@@ -64,7 +168,7 @@
              # Common case.
              # Prepare all the inputs and copy to the input buffers.
              input_batch = self.prepare_inputs(
-@@ -2958,6 +2980,7 @@
+@@ -2958,6 +3038,7 @@
                      if meta_key is not None
                      else None
                  )
@@ -72,7 +176,7 @@
                  if meta_graph is not None:
                      model_state._batch_num_accepted_ready_key = None
                      if model_state._align_mode:
-@@ -3186,17 +3209,22 @@
+@@ -3186,17 +3267,22 @@
                  ):
                      self._exec_meta_graph_warmed.add(post_key)
  
@@ -100,7 +204,7 @@
  
          if batch_desc.cg_mode == CUDAGraphMode.FULL and self.is_first_pp_rank:
              if early_model_inputs is None and not exec_meta_replayed:
-@@ -3383,8 +3411,14 @@
+@@ -3383,8 +3469,15 @@
              kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
              return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
  
@@ -108,25 +212,48 @@
 -        if self.speculator is not None:
 +        # M8 DFlash contexts use accepted rows, not the order in which edges
 +        # were expanded. The token positions in the runner remain dense.
-+        from branch_runtime import state as tree_state
 +        m8=(input_batch.num_reqs==1 and input_batch.num_tokens==8 and
 +            input_batch.num_draft_tokens==7 and not input_batch.is_prefilling_np[0])
 +        if not input_batch.num_draft_tokens:
-+            tree_state().begin(input_batch,grammar_output is None and self._can_use_sm70_greedy_fastpath(input_batch))
++            self._branch.begin(input_batch, grammar_output is None
++                               and (not self._t40_switch or len(self.req_states.req_id_to_index) == 1)
++                               and self._can_use_sm70_greedy_fastpath(input_batch))
 +        if self.speculator is not None and not m8:
              self.speculator.prepare_target_context(
                  input_batch, hidden_states, aux_hidden_states
              )
-@@ -3462,6 +3496,12 @@
+@@ -3462,6 +3555,12 @@
                  computed_prefill_lens + 1,  # +1 to consider the skew in eagle
              )
  
 +        if m8:
 +            # All state commits precede mamba_align. Only the accepted prefix
 +            # enters context projection and storage; the bonus is the next root.
-+            tree_state().commit(num_sampled,input_batch.positions)
++            self._branch.commit(num_sampled,input_batch.positions)
 +            self.speculator.prepare_target_context(input_batch,hidden_states,aux_hidden_states)
 +            assert self.speculator._prepared_context_batch is input_batch
          # Postprocess results and update request states.
          # NOTE: This is intentionally done after creating the AsyncOutput,
          # ensuring that `copy_event` is recorded before calling postprocess.
+@@ -3519,6 +3618,21 @@
+                 self.speculator, "multi_step_decode"
+             ):
+                 propose_extra_kwargs["active_spec_steps"] = next_spec_steps
++            if self._tree_random:
++                branch = self._branch
++                owner = input_batch.req_ids[0]
++                mode = opts = None
++                if (input_batch.num_reqs == 1 and grammar_output is None
++                        and not input_batch.has_structured_output_reqs and branch.dynamic_ok
++                        and self.num_speculative_steps == 7 and not self.use_pp
++                        and hasattr(branch, 'publish') and 1 in self._sm70_greedy_verify_graphs):
++                    if owner in self._tree_random:
++                        if self._tree_available(self.speculator, self.model, get_tp_group()):
++                            self._tree_entry()
++                            mode, opts = 'random', self._tree_random[owner]
++                    elif self._can_use_sm70_greedy_fastpath(input_batch):
++                        mode = 'greedy'
++                self._late.stage(branch, owner, mode, opts)
+             draft_tokens = self.speculator.propose(
+                 input_batch,
+                 attn_metadata,

@@ -1,6 +1,6 @@
 {
   "target_engine": "1Cat-vLLM 1.6.1+cu128",
-  "v1002x2_version": "0.5.0",
+  "v1002x2_version": "0.6.0",
   "patches": [
     {
       "patch": "01_gdn_verify.patch",
