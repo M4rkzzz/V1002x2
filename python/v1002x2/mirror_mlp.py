@@ -1,4 +1,4 @@
-"""Whole MLP islands for TP4 prefill (2+2 NV6 owner pairs [0,1] and [2,3])."""
+"""Whole MLP islands for TP4 prefill (2+2 NV6 owner pairs [0,1] and [2,3]; Waves 3–11A)."""
 from copy import copy
 from dataclasses import replace
 import json
@@ -62,8 +62,13 @@ class Shards:
         self.mlp = mlp
         self.bytes = sum(t.nbytes for t in (*self.remote[1:], s.w1_scales_u8, s.w2_scales_u8, s.g1_t, s.g2_t))
 
-    def __call__(self, x):
-        logits = self.mlp.gate(x)[0]
+    def __call__(self, x, work=None):
+        if work is not None:
+            from pair_api import gate as project_gate
+
+            logits = project_gate(x, self.mlp.gate.weight, work)
+        else:
+            logits = self.mlp.gate(x)[0]
         weights, ids = self.mlp.experts.runner.router.select_experts(
             hidden_states=x, router_logits=logits, input_ids=None,
         )
@@ -72,7 +77,7 @@ class Shards:
         def run(fe, w13, w2, gu, down):
             active = x.new_empty((len(x), 128))
             gate = x.new_empty((len(x), 1))
-            ops.silu_mul_split_gate_gen(active, gate, linear(x, gu))
+            ops.silu_mul_split_gate_gen(active, gate, linear(x, gu) if work is None else project_gate(x, gu, work))
             shared = linear(active, down)
             ops.shared_gate_mul_inplace(shared, gate)
             routed = torch.empty_like(x)
@@ -83,6 +88,9 @@ class Shards:
 
 
 def prepare(model):
+    import trail
+
+    trail.prepare(model)
     from vllm.distributed import get_tp_group
 
     tp = get_tp_group()
@@ -145,6 +153,10 @@ def whole(h, a, b, shards, residual, attn, inj):
 
 
 def tail(h, a, b, shards, residual, attn, inj):
+    import hc_bridge_var as va
+
+    if va.MIRROR != "off" and va.eligible(len(attn)):
+        return va.mirror(h, a, b, shards, residual, attn, inj, local_moe)
     ops = torch.ops.vllm
     h1, norm = ops.qwen38_hc_sequence_combine_norm(
         residual, attn, inj, a.hc_norm.weight,
@@ -169,6 +181,14 @@ def plain(layer, b, residual, attn, inj):
     return b.sequence_parallel_combine_and_mix(h1, mlp, gate)
 
 
+def _brook_run(mode, h, a, b, shards, res, attn, inj):
+    import hc_bridge_w9 as wb
+
+    if mode == 2 and wb.BROOK != "off":
+        return wb.run(h, res, attn, None, inj, wb.weights(a), wb.BROOK, (wb.weights(b), shards))
+    return brook_pipeline.run(mode, h, a, b, shards, res, attn, inj)
+
+
 @torch.library.custom_op("v1002x2::mirror_mlp", mutates_args=())
 def segment(
     residual: torch.Tensor, attn: torch.Tensor, injection: torch.Tensor, layer_id: int,
@@ -183,18 +203,23 @@ def segment(
     if _phase == "control":
         return plain(layer, b, residual, attn, injection)
     args = tp_handle(), layer.mlp_hyper_connection, b, shards, residual, attn, injection
+    import w7ops
+    import hc_bridge_var as va
+
+    if n == 6144 and w7ops.active == n and _phase == "trial" and va.link is not None:
+        return va.pipeline(*args, local_moe)
     if n != 8192 or _phase == "whole":
         return fn(*args)
     if layer_id not in _verified:
         want = whole(*args)
-        got = brook_pipeline.run(_brook, *args)
+        got = _brook_run(_brook, *args)
         errors = [(x.view(torch.int16) != y.view(torch.int16)).count_nonzero().item() for x, y in zip(want, got, strict=True)]
         assert not any(errors), (layer_id, errors)
         _verified.add(layer_id)
         if _verified == set(range(FIRST, STOP)):
             print(f"[brook] rank={torch.cuda.current_device()} mode={_brook} exact_layers={len(_verified)}", flush=True)
         return got
-    return brook_pipeline.run(_brook, *args)
+    return _brook_run(_brook, *args)
 
 
 @segment.register_fake

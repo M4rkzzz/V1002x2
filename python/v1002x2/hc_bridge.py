@@ -1,4 +1,4 @@
-"""Cut-through TP4 HC for one full 8K prefill block. Inputs are rank-local."""
+"""Cut-through TP4 HC for prefill blocks (Waves 3–11A: full 8K, variable 4K–8K, and small-tail 256–768)."""
 import torch
 import sm70_2x2_ar as ar
 
@@ -41,10 +41,23 @@ def hc_sequence(
     injection: torch.Tensor, norm: torch.Tensor, down: torch.Tensor, up: torch.Tensor,
     eps: float, packed: bool, defer_min_m: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    import hc_bridge_var as va
+    import hc_bridge_w9 as wb
+
+    m = first.shape[0] // (2 if packed else 1)
+    if (m == 8192 and wb.ORD != "off") or (va.eligible(m) and va.ORD != "off"):
+        if packed:
+            first, second = first.chunk(2, dim=0)
+        plan = wb if m == 8192 else va
+        return plan.run(tp_handle(), residual, first, second, injection, (norm, down, up, float(eps)), plan.ORD)
     if first.shape[0] == (16384 if packed else 8192):
         if packed:
             first, second = first.chunk(2, dim=0)
         return bridge(tp_handle(), residual, first, second, injection, norm, down, up, eps)
+    import trail
+
+    if trail.active:
+        return trail.bridge(residual, first, second, injection, norm, down, up, eps, packed)
     hidden, x = torch.ops.vllm.qwen38_hc_sequence_combine_norm(
         residual, first, injection, norm, eps, packed, True, True, second,
     )

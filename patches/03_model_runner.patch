@@ -72,7 +72,7 @@
                  if meta_graph is not None:
                      model_state._batch_num_accepted_ready_key = None
                      if model_state._align_mode:
-@@ -3186,6 +3209,8 @@
+@@ -3186,17 +3209,22 @@
                  ):
                      self._exec_meta_graph_warmed.add(post_key)
  
@@ -81,7 +81,26 @@
          inputs_embeds = None
          if self.supports_mm_inputs and self.is_first_pp_rank:
              # Run MM encoder (if needed) and get multimodal embeddings.
-@@ -3383,8 +3408,14 @@
+             # Only first PP rank prepares multimodal embeddings.
+             # NOTE(woosuk): We must call get_mm_embeddings even during dummy runs
+             # to obtain inputs_embeds, because the compiled model expects this input.
+-            inputs_embeds = self.model_state.get_mm_embeddings(
+-                scheduler_output.scheduled_encoder_inputs,
+-                input_batch,
+-                self.req_states,
+-            )
++            direct8 = not dummy_run and step8 and not scheduler_output.scheduled_encoder_inputs and not np.any(input_batch.is_prefilling_np)
++            if not direct8 or recording_step:
++                inputs_embeds = self.model_state.get_mm_embeddings(
++                    scheduler_output.scheduled_encoder_inputs, input_batch, self.req_states,
++                )
++            if direct8:
++                import w6target
++                inputs_embeds = w6target.gather(self, input_batch.input_ids, self.model_state.encoder_runner.inputs_embeds[:8], recording_step)
+ 
+         if batch_desc.cg_mode == CUDAGraphMode.FULL and self.is_first_pp_rank:
+             if early_model_inputs is None and not exec_meta_replayed:
+@@ -3383,8 +3411,14 @@
              kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
              return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
  
@@ -98,7 +117,7 @@
              self.speculator.prepare_target_context(
                  input_batch, hidden_states, aux_hidden_states
              )
-@@ -3462,6 +3493,12 @@
+@@ -3462,6 +3496,12 @@
                  computed_prefill_lens + 1,  # +1 to consider the skew in eagle
              )
  

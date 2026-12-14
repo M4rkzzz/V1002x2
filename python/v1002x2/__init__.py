@@ -3,7 +3,7 @@
 import sys
 from ._loader import resolve_build_dir
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # CPython loads the native collective as a top-level extension.
 _build = str(resolve_build_dir())

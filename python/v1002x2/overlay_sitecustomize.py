@@ -23,6 +23,17 @@ os.environ.setdefault('V1002X2_BUILD_DIR', str(_BUILD))
 os.environ.setdefault('RADIANT_COLLECTIVES', '2')
 os.environ.setdefault('TAGWIRE_PATH', '5')
 os.environ.setdefault('AR2X2_HC_FUSE', '0')
+os.environ.setdefault('AR2X2_QSA_FUSE_QG', '0')
+os.environ.setdefault('W9A', 'split')
+os.environ.setdefault('W9A_MIRROR', 'split')
+os.environ.setdefault('W9B', 'off')
+os.environ.setdefault('W9B_BROOK', 'off')
+os.environ.setdefault('W10_STRIDE', '1')
+os.environ.setdefault('W10D', 'on')
+os.environ.setdefault('W12_GATES', '1,0,1,0')
+os.environ.setdefault('W12_BANDS', '32,32,48,48')
+os.environ.setdefault('DSH_QSA_ADDRESS', '1')
+os.environ.setdefault('DSH_QSA_PREFILL_MODE', '4')
 _NUMA_BOUND = False
 
 
@@ -69,6 +80,10 @@ if os.environ.get("AR2X2_ENABLE", "1") == "1" or (0.1 <= _FRAC < 1.0):
         if getattr(torch_mod, "_ar2x2_dev_hooked", False):
             return
         torch_mod._ar2x2_dev_hooked = True
+        import trail
+        import w7ops
+        trail.bind(torch_mod)
+        w7ops.bind(torch_mod)
 
         def _on_dev(device):
             _bind_numa_for_device(device)
@@ -132,6 +147,7 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
         import torch.distributed as dist
 
         import sm70_2x2_ar
+        import w7ops
 
         Cls = mod.CudaCommunicator
         _orig_init = Cls.__init__
@@ -292,6 +308,10 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
                         use_int8 = (mode == "int8")
                         _record(self, "all_reduce", input_, f"2x2_dma_{mode}")
                         out = torch.empty_like(input_)
+                        if w7ops.active and not use_int8:
+                            owner = w7ops.owner(sm70_2x2_ar, self._sm70_2x2_handle, self.rank_in_group, input_, out)
+                            if owner is not None:
+                                return owner
                         sm70_2x2_ar.all_reduce_dma_out(self._sm70_2x2_handle, input_, out, use_int8)
                         return out
                 _record(self, "all_reduce", input_, "2x2_ar")
@@ -443,7 +463,18 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
         Cls = getattr(mod, "GPUModelRunner", None)
         if Cls is None:
             return
-        _orig_exec = Cls.execute_model
+        import trail
+        _stock = Cls.execute_model
+
+        def _orig_exec(self, sched, *args, **kwargs):
+            if not trail.eligible(sched):
+                return _stock(self, sched, *args, **kwargs)
+            trail.active = True
+            try:
+                return _stock(self, sched, *args, **kwargs)
+            finally:
+                trail.active = False
+
         _orig_samp = Cls.sample_tokens
         _prof_state = {"active": None, "mode": None, "left": 0, "out": None}
 
@@ -455,6 +486,15 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
                 index_schedule.set_step(scheduler_output.num_scheduled_tokens)
                 if index_schedule.mode == 'diagnose' and torch.cuda.current_device() == 0:
                     return index_schedule.diagnose(_orig_exec, self, scheduler_output, *args, **kwargs)
+                import w7ops
+                w7ops.enter(scheduler_output)
+                try:
+                    return _run_exec(self, scheduler_output, *args, **kwargs)
+                finally:
+                    w7ops.leave()
+            return _run_exec(self, scheduler_output, *args, **kwargs)
+
+        def _run_exec(self, scheduler_output, *args, **kwargs):
             if getattr(self, "rank", 0) == 0:
                 ntok = getattr(scheduler_output, "total_num_scheduled_tokens", -1)
                 if _prof_state["active"] is None and _is_prof_on():
@@ -532,6 +572,9 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
 
         Cls.execute_model = _wrapped_exec
         Cls.sample_tokens = _wrapped_samp
+        import positions11
+        positions11.install(Cls)
+        positions11.install_tokens(Cls)
 
     def _patch_dflash2_speculator(mod):
         if getattr(mod, "_ar2x2_prof_patched", False):
@@ -570,7 +613,17 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
         import torch
         import sm70_2x2_ar
 
+        _qsa_bound = False
+        if os.environ.get("DSH_QSA_ADDRESS", "1") == "1":
+            import qsa_address_dispatch
+            _qsa_bound = bool(qsa_address_dispatch.bind(mod))
+
         _orig_qsa = mod.qsa_sparse_paged_attention
+        stride_indices = (
+            os.getenv("W10_STRIDE", "1") == "1"
+            and _qsa_bound
+            and os.getenv("DSH_QSA_PREFILL_MODE", "4") == "4"
+        )
 
         def _wrapped_qsa(
             q,
@@ -638,11 +691,14 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
                     og_merged = None
 
                 out_merged = torch.empty((half_M, 8, 256), dtype=q_c.dtype, device=q_c.device)
+                indices = logical_indices[half_id::2]
+                if not (stride_indices and kv_cache_dtype in ("int8", "int8_per_token_head")):
+                    indices = indices.contiguous()
                 _orig_qsa(
                     q_merged,
                     k_cache,
                     v_cache,
-                    logical_indices[half_id::2].contiguous(),
+                    indices,
                     block_table,
                     token_to_req[half_id::2].contiguous(),
                     out_merged,
@@ -785,6 +841,7 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
 
     import native_bpe
     import ramp
+    import w7ops
     _HOOKS = {
         "vllm.entrypoints.openai.api_server": ramp.bind,
         "vllm.renderers.hf": native_bpe.bind,
@@ -794,6 +851,7 @@ if __name__ == "sitecustomize" and os.environ.get("AR2X2_ENABLE", "1") == "1":
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator": _patch_dflash2_speculator,
         "vllm.models.qwen4_exp.nvidia.ops.qsa": _patch_qsa_ops,
         "vllm.models.qwen4_exp.nvidia.hyperconnection": _patch_hyperconnection,
+        "vllm.models.qwen4_exp.nvidia.model": w7ops.patch_model,
     }
 
     class _PostImportLoader(importlib.abc.Loader):

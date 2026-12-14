@@ -136,6 +136,31 @@ static void finish(Handle2x2* h,cudaStream_t s,const uint4* x,uint4* full) {
   const int rank=h->rank;
   auto* remote=full+(rank^2)*Vecs;
   exchange<true><<<PF_NV_BLOCKS,256,0,s>>>(x,full+rank*Vecs,full+(rank^1)*Vecs,mail(h),0,Vecs);
+  // 9:4 = [2,2 | 2,1,1]; 17:4 = [2,2 | 3,1]. Keep prefix and RS intact.
+  if (w.n==4 && (h->link_mode==9 || h->link_mode==17)) {
+    constexpr int Mi=1<<20;
+    constexpr int off5[]={0,2,4,6,7,8},off4[]={0,2,4,7,8};
+    const bool five=h->link_mode==9;
+    const int* off=five?off5:off4;
+    for(int p=0;p<(five?5:4);++p){
+      const int pos=off[p]*Mi,len=(off[p+1]-off[p])*Mi;
+      if(p>=2){
+        CUDA_CHECK(cudaMemcpyAsync(w.local_buf+pos,reinterpret_cast<const uint8_t*>(x)+pos,len,cudaMemcpyDeviceToHost,h->dma_stream));
+        stream_signal(h,h->dma_stream,w.send+p*FLAG_STRIDE,w.seq);
+      }
+      stream_wait_ge(h,h->h2d_stream,w.recv+p*FLAG_STRIDE,w.seq);
+      CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(remote)+pos,w.remote_buf+pos,len,cudaMemcpyHostToDevice,h->h2d_stream));
+      // Combine the first two incoming pieces for NV6 in mode 9. Exactly
+      // four exchange tickets in both modes, with one ACK per host slot.
+      if(five && p==0)continue;
+      const int lo=(five && p==1)?0:pos;
+      CUDA_CHECK(cudaEventRecord(h->ev_h2d,h->h2d_stream));
+      CUDA_CHECK(cudaStreamWaitEvent(s,h->ev_h2d,0));
+      exchange<false><<<PF_NV_BLOCKS,256,0,s>>>(remote,nullptr,full+(rank^3)*Vecs,mail(h),lo/16,(pos+len-lo)/16);
+    }
+    w.join();
+    return;
+  }
   for (int p=0;p<w.n;++p) {
     if (p>=w.n/2) w.issue(p,reinterpret_cast<const uint8_t*>(x));
     w.receive(p,reinterpret_cast<uint8_t*>(remote));

@@ -54,3 +54,17 @@
              is_sm70_decode_graph_compiling()
              or (
                  not torch.compiler.is_compiling()
+@@ -3234,7 +3265,12 @@
+     if not isinstance(layer, Qwen4ExpQSAAttention):
+         raise TypeError(f"{layer_name} is not a Qwen4Exp QSA owner")
+     if prepare_row_prefill:
+-        q, k, v, output_gate = layer._project_qkv_gate(query, positions)
++        w10d_mode = os.getenv("W10D", "off")
++        if w10d_mode in ("compare", "on"):
++            from w10d import project
++            q, k, v, output_gate = project(layer, query, positions, w10d_mode)
++        else:
++            q, k, v, output_gate = layer._project_qkv_gate(query, positions)
+         query = q.view(-1, layer.num_heads, layer.head_dim)
+         key = k.view(-1, layer.num_kv_heads, layer.head_dim)
+         value = v.view_as(key)

@@ -1,0 +1,64 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -23,6 +23,9 @@
+ """
+ 
+ from contextlib import nullcontext
++from asm_gate import gate8
++from asm_project import project as fixed_project
++from hc_bridge import hc_sequence
+ 
+ import torch
+ from torch import nn
+@@ -80,6 +83,8 @@
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     m = xn.shape[0]
+     xn_c = xn if xn.is_contiguous() else xn.contiguous()
++    if m == 8 and not p2p_allgather:
++        return fixed_project(xn_c, down_w, up_w)
+     down_out = torch.nn.functional.linear(xn_c, down_w)
+     if m >= 32 and not torch.cuda.is_current_stream_capturing():
+         lora = torch.empty((m, 256), dtype=torch.float16, device=xn_c.device)
+@@ -119,8 +124,7 @@
+         lora = down_out
+         injection = xn_c.new_empty((0, 4))
+     lora = hc_silu(lora, 4)
+-    gate = torch.nn.functional.linear(lora, up_w)
+-    block = hc_gate_mix(xn_c, gate, 4)
++    block = gate8(lora, up_w, xn_c)
+     if p2p_allgather:
+         from vllm.distributed import get_tp_group
+ 
+@@ -330,6 +334,10 @@
+         fused_h2048 = self._project_h2048_fused(xn, p2p_allgather=False)
+         if fused_h2048 is not None:
+             return fused_h2048
++        if self.hidden_size == 2048 and self.lora_rank == 256 and self.hc_count == 4:
++            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
++            block, injection = fixed_project(xn, down.weight, self.input_mix_weight_up.weight)
++            return block, injection if self.use_combine else None
+         if self.use_combine:
+             fused_fp16 = maybe_apply_qwen38_sm70_fp16_fused_hc(
+                 self.input_mix_weight_down_block_inject,
+@@ -364,6 +372,8 @@
+             injection = None
+ 
+         lora = hc_silu(lora, self.hc_count)
++        if self.hidden_size == 2048 and self.lora_rank == 256 and self.hc_count == 4:
++            return gate8(lora, self.input_mix_weight_up.weight, xn), injection
+         gate = self.input_mix_weight_up(lora)
+         return hc_gate_mix(xn, gate, self.hc_count), injection
+ 
+@@ -514,6 +524,12 @@
+             getattr(self, "_partial_inputs", False)
+             or getattr(self, "_prefill_seq_partial", False)
+         )
++        if is_partial and self.use_combine and self.hidden_size == 2048:
++            return hc_sequence(hidden_states, first, second, injection, self.hc_norm.weight,
++                               self.input_mix_weight_down_block_inject.weight,
++                               self.input_mix_weight_up.weight, float(self.config.rms_norm_eps),
++                               getattr(self, "_hcx_moe_payload", False) and not separate,
++                               self._prefill_peer_pull_threshold())
+         hidden, normalized = hc_sequence_combine_norm(
+             hidden_states,
+             first,

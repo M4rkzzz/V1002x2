@@ -36,8 +36,8 @@ class ExactPatchTest(unittest.TestCase):
 
     def test_manifest(self):
         entries = json.loads((PATCHES / "manifest.json").read_text())["patches"]
-        self.assertEqual(len(entries), 14)
-        self.assertEqual(len({e["module"] for e in entries}), 14)
+        self.assertEqual(len(entries), 17)
+        self.assertEqual(len({e["module"] for e in entries}), 17)
         self.assertEqual({e["patch"] for e in entries}, {p.name for p in PATCHES.glob("*.patch")})
         for entry in entries:
             rel = "vllm/" + entry["rel"]
@@ -57,9 +57,14 @@ os.environ.update(AR2X2_ENABLE='1', V1002X2_OVERLAY_DIR=str(root / 'patches'))
 site = runpy.run_path(str(root / 'python/v1002x2/overlay_sitecustomize.py'), run_name='sitecustomize')
 finder = sys.meta_path[0]
 hooks = site['_HOOKS']
-assert len(hooks) == 8 and len(finder.sources) == 14
+assert len(hooks) == 9 and len(finder.sources) == 17
 assert hooks.keys() & finder.sources.keys() == {
-    'vllm.v1.worker.gpu.model_runner', 'vllm.v1.worker.gpu.spec_decode.dflash2.speculator'}
+    'vllm.v1.worker.gpu.model_runner',
+    'vllm.v1.worker.gpu.spec_decode.dflash2.speculator',
+    'vllm.models.qwen4_exp.nvidia.ops.qsa',
+    'vllm.models.qwen4_exp.nvidia.hyperconnection',
+    'vllm.models.qwen4_exp.nvidia.model',
+}
 for name, path in finder.sources.items():
     spec = finder.find_spec(name)
     assert Path(spec.origin) == path

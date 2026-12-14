@@ -1,15 +1,19 @@
 --- a/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
 +++ b/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
-@@ -49,7 +49,7 @@
+@@ -49,7 +49,11 @@
      from vllm.config import VllmConfig
  
  logger = init_logger(__name__)
 -KEEP = 128
++import ctypes as C
++from _loader import load_lib as _v100_load_lib
++_score32=_v100_load_lib('libtarget_head_post.so').score32
++_score32.argtypes=[C.c_void_p]*5
 +KEEP = 32
  _CANDIDATE_TOPK_KEEP = 128
  _MAX_BOUNDED_ROWS = 64
  
-@@ -234,12 +234,13 @@
+@@ -234,12 +238,13 @@
  
  
  @triton.jit
@@ -27,7 +31,7 @@
      best = tl.max(value, 0)
      best_id = tl.min(tl.where(value == best, ids, 2147483647), 0)
      valid = (
-@@ -707,6 +708,9 @@
+@@ -707,8 +712,17 @@
      coarse, norms, upper, ids = _proposal(
          x, codes, scales, coefficients, native_policy, return_upper=return_upper
      )
@@ -35,9 +39,18 @@
 +        _bounded_pair.logged=True
 +        print(f'[keep] rank={torch.cuda.current_device()} keep={KEEP} draft={_CANDIDATE_TOPK_KEEP}',flush=True)
      scores = torch.empty(rows, KEEP, device=x.device, dtype=torch.float16)
-     torch.ops._C.sm70_fp16_candidate_scores_out(scores, x, weight, ids, True)
+-    torch.ops._C.sm70_fp16_candidate_scores_out(scores, x, weight, ids, True)
++    if rows==8 and not return_upper:
++        assert weight.shape==(62080,2048) and weight.is_contiguous() and ids.dtype==torch.int32
++        status=_score32(x.data_ptr(),weight.data_ptr(),ids.data_ptr(),scores.data_ptr(),torch.cuda.current_stream().cuda_stream)
++        assert not status,status
++        if torch.cuda.is_current_stream_capturing():print(f'[w6b] rank={torch.cuda.current_device()} capture=1',flush=True)
++    else:
++        torch.ops._C.sm70_fp16_candidate_scores_out(scores, x, weight, ids, True)
      packet = torch.empty(rows, 3, device=x.device, dtype=torch.float32)
-@@ -723,10 +727,15 @@
+     _finish_packet[(rows,)](
+         ids,
+@@ -723,10 +737,15 @@
          max(32, triton.next_power_of_2(KEEP)),
          num_warps=2 if KEEP > 32 else 1,
      )
@@ -55,7 +68,7 @@
      dense = coarse
      torch.ops._C.sm70_fp16_masked_head_out(dense, x, weight, flags, True)
      tiles = triton.cdiv(vocab, 1024)
-@@ -978,6 +987,9 @@
+@@ -978,6 +997,9 @@
              head.weight.detach(), self.native_ops
          )
          head.weight._sm70_shared_qpn8 = (codes, scales)
@@ -65,7 +78,7 @@
          head._sm70_bounded_head_ref = weakref.ref(self)
          self.register_buffer("codes", codes, persistent=False)
          self.register_buffer("scales", scales, persistent=False)
-@@ -1099,6 +1111,20 @@
+@@ -1099,6 +1121,20 @@
          from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
          from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
  

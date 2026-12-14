@@ -1,0 +1,109 @@
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -11,6 +11,7 @@
+ 
+ import regex as re
+ import torch
++import index_schedule as schedule
+ 
+ from vllm.config.sm70_sparse import sparse_policy
+ from vllm.logger import init_logger
+@@ -1944,6 +1945,22 @@
+         2 * sparse_policy().value("qsa_score_tile_mb") * 1024**2,
+     )
+     rows_per_chunk = max(1, logits_bytes // max(score_columns * 4, 1))
++    retile = tp_folded8 and rows == 2048 and 16384 < score_columns <= 65536
++    if retile and schedule.mode == 'equal':
++        rows_per_chunk = schedule.tile_rows(score_columns)
++    import w7ops
++    tail_tile = tp_folded8 and w7ops.active==6144 and 16384<score_columns<=65536 and rows_per_chunk>=512
++    if tail_tile:
++        rows_per_chunk=512
++    # Single folded TP4 block: out is write-only until the final expand.
++    # Its first 8192*2048 int32 lanes can hold 64 MiB of FP32. Only split
++    # independent query rows; K, head order, and per-row Top512 are unchanged.
++    scratch12 = (tp_folded8 and w7ops.active==8192 and rows==2048
++                 and score_columns % 2048 == 0 and 2048 <= score_columns <= 32768
++                 and out.shape==(8192,2051) and out.dtype==torch.int32
++                 and out.is_contiguous() and out.data_ptr()%16==0)
++    if scratch12:
++        rows_per_chunk = 2048 if score_columns<=8192 else (1024 if score_columns<=16384 else 512)
+     chunk_rows = min(rows, rows_per_chunk)
+     blocks_buffer = torch.empty(
+         (tp_step or chunk_rows, block_topk), dtype=torch.int32, device=q.device
+@@ -1988,12 +2005,20 @@
+         if not fused_done:
+             if contiguous_keys is not None and key_valid is not None:
+                 assert all_visible is not None
+-                logits, visible_blocks = _qsa_mqa_cublas(
+-                    q[row_slice],
+-                    contiguous_keys,
+-                    key_valid,
+-                    all_visible[row_slice],
+-                )
++                if tp_folded8:
++                    import w8g
++                    if scratch12:
++                        logits = out.view(torch.float32).view(-1)[:(row_end-row_start)*score_columns].view(-1,score_columns)
++                        visible_blocks = all_visible[row_slice]
++                        w8g.launch(q[row_slice],contiguous_keys,key_valid,visible_blocks,logits)
++                    else:
++                        logits, visible_blocks = w8g.score(
++                            q[row_slice], contiguous_keys, key_valid, all_visible[row_slice], _qsa_mqa_cublas
++                        )
++                else:
++                    logits, visible_blocks = _qsa_mqa_cublas(
++                        q[row_slice], contiguous_keys, key_valid, all_visible[row_slice]
++                    )
+             else:
+                 logits, visible_blocks = qsa_mqa_paged(
+                     q[row_slice],
+@@ -2035,9 +2060,14 @@
+                     )
+                     logger.info_once("Using exact SM70 MTP batch QSA selector.")
+                 else:
+-                    _sm70_qsa_lexicographic_topk_op()(
+-                        logits, visible_blocks, blocks, block_topk
+-                    )
++                    if (tp_folded8 and (score_columns == 4096 or 8192 <= score_columns <= 65536)
++                            and not hasattr(torch.ops._C_qsa_sm70, 'qsa_lexicographic_topk')):
++                        import w8e
++                        w8e.select(torch.ops._C.qsa_lexicographic_topk, logits, visible_blocks, blocks, tp_folded8)
++                    else:
++                        _sm70_qsa_lexicographic_topk_op()(
++                            logits, visible_blocks, blocks, block_topk
++                        )
+             else:
+                 topk_op = (
+                     torch.ops._C.cooperative_topk
+@@ -2065,6 +2095,10 @@
+                 out[row_slice],
+             )
+     if tp_step:
++        if retile and schedule.mode == 'compare':
++            schedule.compare(q, contiguous_keys, key_valid, all_visible, blocks_buffer,
++                             _qsa_mqa_cublas, _sm70_qsa_lexicographic_topk_op(),
++                             tp_group.rank_in_group, rows_per_chunk)
+         # Gather the compressed block IDs, not the four-times wider expanded
+         # token matrix. Padding is confined to the last rank and discarded.
+         blocks_buffer[rows:].fill_(-1)
+@@ -2084,7 +2118,18 @@
+             )
+             peer_owner.allgather_ag_into(gathered_blocks, blocks_buffer)
+         else:
+-            gathered_blocks = tp_group.all_gather(blocks_buffer, dim=0)[: out.shape[0]]
++            import w7ops
++            native = (exact_topk and contiguous_keys is not None and
++                      not hasattr(torch.ops._C_qsa_sm70,'qsa_lexicographic_topk') and
++                      (rows % rows_per_chunk or min(rows,rows_per_chunk)) > 64)
++            if tp_folded8 and w7ops.active in (4096,6144,8192):
++                import w8a
++                if w8a.try_expand(w7ops,blocks_buffer,out,tp_group,max_seq_len,compress_ratio,tp_folded8,native,
++                                  query_positions,sequence_lengths,token_to_req):
++                    return out
++            gathered_blocks=w7ops.blocks(blocks_buffer,out,tp_group,max_seq_len,compress_ratio,tp_folded8,native)
++            if gathered_blocks is None:
++                gathered_blocks = tp_group.all_gather(blocks_buffer, dim=0)[: out.shape[0]]
+         if tp_folded4:
+             # Gathered layout is [blk0, blk3, blk1, blk2]; restore [0, 1, 2, 3].
+             h_step = out.shape[0] >> 2

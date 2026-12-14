@@ -79,8 +79,8 @@ def main():
         compile(body, rel, 'exec')
         files[out / 'vllm' / rel] = body
         print('OK', entry['patch'])
-    if len(files) != 14:
-        raise ValueError('expected 14 distinct overlay files')
+    if len(files) != 17:
+        raise ValueError(f'expected 17 distinct overlay files, got {len(files)}')
     files[out / 'sitecustomize.py'] = (ROOT / 'python/v1002x2/overlay_sitecustomize.py').read_text(encoding='utf-8')
     files[out / 'manifest.json'] = (PATCHES / 'manifest.json').read_text(encoding='utf-8')
     if not args.check:
@@ -93,7 +93,7 @@ def main():
             with NamedTemporaryFile('w', encoding='utf-8', newline='\n', dir=dest.parent, delete=False) as f:
                 f.write(body)
             Path(f.name).replace(dest)
-    print('14/14 exact patches:', 'check only' if args.check else out)
+    print(f'{len(files) - 2}/{len(files) - 2} exact patches:', 'check only' if args.check else out)
 
 
 if __name__ == '__main__':
